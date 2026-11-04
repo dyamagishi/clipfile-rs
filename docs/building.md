@@ -105,6 +105,11 @@ uv run --project ../clip-file python tests/compare_python_builder.py --python-re
 ```
 
 This checks generated raster-document interoperability. The new Rust-generated
-files have not yet been manually reopened/resaved in CSP as part of this change.
-It does not establish arbitrary vector/text/animation object creation or full
-CSP compositing parity.
+files were initially checked without a CSP reopen/resave pass. Subsequent
+synthetic calibration in CSP 5.1.5 EX confirmed PNG input retention and
+save/reopen export stability for the measured raster cases. Adding a mask or
+folder exposed missing `ElemScheme` allocation high-water marks; the builder
+now initializes those marks from its generated rows. A CSP mask/folder edit
+round trip was checked for unique IDs and updated counters after this fix.
+These checks do not establish arbitrary vector/text/animation object creation
+or full CSP compositing parity.

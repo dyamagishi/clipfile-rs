@@ -27,6 +27,7 @@ rusqlite = { version = "0.39.0", default-features = false, features = ["bundled"
 default = []
 sqlite = ["dep:rusqlite"]
 raster = ["sqlite", "dep:flate2"]
+render = ["raster"]
 image = ["raster", "dep:image"]
 animation = ["sqlite", "dep:flate2"]
 timelapse = ["sqlite", "dep:flate2"]
@@ -36,6 +37,7 @@ build = ["write", "image"]
 [dev-dependencies]
 glob = "0.3"
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10.9"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -75,6 +77,14 @@ required-features = ["sqlite"]
 [[example]]
 name = "export_raster"
 required-features = ["image"]
+
+[[example]]
+name = "export_canvas"
+required-features = ["render", "image"]
+
+[[example]]
+name = "convert_cmyk"
+required-features = ["render", "image"]
 
 [[example]]
 name = "inspect_animation"
@@ -157,3 +167,7 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = "warn"
+
+[[example]]
+name = "convert_rgb"
+required-features = ["render", "image"]

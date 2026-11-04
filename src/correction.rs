@@ -313,6 +313,17 @@ pub enum Correction {
         /// Ordered gradient stops.
         stops: Vec<CorrectionGradientStop>,
     },
+    /// Kind 9 with the extended gradient header used by current CSP files.
+    GradientMapWithMixing {
+        /// Ordered gradient stops.
+        stops: Vec<CorrectionGradientStop>,
+        /// Stored mixing mode: 0 normal, 1 perceptual, 2 Photoshop-compatible
+        /// perceptual, or 3 Photoshop-compatible linear. Future values remain raw.
+        mixing_mode: i32,
+        /// Stored brightness correction: 0 none through 4 maximum.
+        /// The value is retained even when the selected mode disables its UI.
+        brightness_correction: i32,
+    },
     /// A future correction kind whose bounded payload is preserved.
     Unknown {
         /// Original big-endian kind value.
@@ -335,7 +346,7 @@ impl Correction {
             Self::ReverseGradient => 6,
             Self::Posterization { .. } => 7,
             Self::Threshold { .. } => 8,
-            Self::GradientMap { .. } => 9,
+            Self::GradientMap { .. } | Self::GradientMapWithMixing { .. } => 9,
             Self::Unknown { kind, .. } => *kind,
         }
     }
@@ -677,11 +688,21 @@ fn parse_gradient_map(parser: &mut Parser<'_>, limits: Limits) -> Result<Correct
             parser.remaining()
         )));
     }
-    require_token(parser.i32()?, 16, "gradient header")?;
+    let header_size = parser.i32()?;
+    if !matches!(header_size, 16 | 24) {
+        return Err(correction_error(format!(
+            "unexpected gradient header {header_size} (expected 16 or 24)"
+        )));
+    }
     require_token(parser.i32()?, 28, "gradient stop record size")?;
     let stop_count = parser.nonnegative_size("gradient stop count")?;
     require_count(stop_count, 0, limits, "gradient stops")?;
     require_token(parser.i32()?, 16, "gradient curve record size")?;
+    let mixing = if header_size == 24 {
+        Some((parser.i32()?, parser.i32()?))
+    } else {
+        None
+    };
 
     let stop_bytes = stop_count
         .checked_mul(28)
@@ -756,7 +777,15 @@ fn parse_gradient_map(parser: &mut Parser<'_>, limits: Limits) -> Result<Correct
             curve_points,
         });
     }
-    Ok(Correction::GradientMap { stops })
+    Ok(if let Some((mixing_mode, brightness_correction)) = mixing {
+        Correction::GradientMapWithMixing {
+            stops,
+            mixing_mode,
+            brightness_correction,
+        }
+    } else {
+        Correction::GradientMap { stops }
+    })
 }
 
 fn require_size(parser: &Parser<'_>, expected: usize, name: &str) -> Result<()> {
@@ -983,6 +1012,30 @@ mod tests {
         assert_eq!(stops[0].opacity_8bit(), 0x78);
         assert_eq!(stops[0].position_percent(), 50.0);
         assert_eq!(stops[0].curve_points()[0].input(), 0.25);
+    }
+
+    #[test]
+    fn extended_gradient_header_preserves_mixing_and_disabled_brightness() {
+        for (mixing_mode, brightness_correction) in
+            [(0_i32, 3_i32), (1, 0), (2, 4), (3, 2), (99, -1)]
+        {
+            let words = [24, 24, 28, 0, 16, mixing_mode, brightness_correction];
+            let body: Vec<u8> = words.into_iter().flat_map(i32::to_be_bytes).collect();
+            let parsed = parse_correction(&wrap(9, &body), Limits::default()).unwrap();
+            assert_eq!(parsed.kind(), 9);
+            assert_eq!(
+                parsed,
+                Correction::GradientMapWithMixing {
+                    stops: Vec::new(),
+                    mixing_mode,
+                    brightness_correction,
+                }
+            );
+            let mut truncated = body;
+            truncated.truncate(truncated.len() - 4);
+            truncated[..4].copy_from_slice(&20_i32.to_be_bytes());
+            assert!(parse_correction(&wrap(9, &truncated), Limits::default()).is_err());
+        }
     }
 
     #[test]

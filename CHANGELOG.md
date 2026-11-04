@@ -9,6 +9,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Typed line-extraction controls and saved precision selectors, plus measured
+  RGB8 raster evaluation for width adjustments 0 through 5, optional
+  posterization with 1 through 8 bounded nodes and the default variant. A
+  borrowed node iterator retains variable-length metadata, including unknown
+  words. Posterization quantizes luminance and
+  transparency before extraction. Other contexts continue to return unsupported errors.
 - Optional `build` feature and `RasterDocumentBuilder` for template-free RGBA
   documents with positioned raster layers, opacity, nested folders, mipmap
   metadata, thumbnails, and generated or explicit PNG previews.

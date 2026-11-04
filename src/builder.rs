@@ -398,6 +398,7 @@ impl RasterDocumentBuilder {
             }
             connection.execute("INSERT INTO LayerThumbnail (_PW_ID,MainId,CanvasId,LayerId,ThumbnailDrewMode,ThumbnailFixMode,ThumbnailCanvasWidth,ThumbnailCanvasHeight,ThumbnailUseDrawColor,ThumbnailMainColorRed,ThumbnailMainColorGreen,ThumbnailMainColorBlue,ThumbnailSubColorRed,ThumbnailSubColorGreen,ThumbnailSubColorBlue,ThumbnailOffscreen) VALUES (?1,?2,2,?2,0,-1,?3,?4,0,0,0,0,0,0,0,?5)",params![index as i64+1,id,self.width,self.height,base_offscreen+5])?;
         }
+        initialize_element_counters(&connection)?;
         let mut database_offset = 80_u64;
         for (identifier, payload) in &external {
             connection.execute(
@@ -503,6 +504,39 @@ impl RasterDocumentBuilder {
         }
         Ok(composite)
     }
+}
+
+fn initialize_element_counters(connection: &Connection) -> Result<()> {
+    // CSP uses these high-water marks when allocating masks, folders and other
+    // new objects. An empty ElemScheme makes it reuse IDs already in this file.
+    // Element-type tags were checked against a fresh CSP 5.1.5 document.
+    for (table, element_type, column) in [
+        ("Project", 1, "_PW_ID"),
+        ("Canvas", 2, "MainId"),
+        ("Layer", 4, "MainId"),
+        ("CanvasItem", 2048, "_PW_ID"),
+        ("CanvasItemBank", 1024, "MainId"),
+        ("AnimationCutBank", 1024, "MainId"),
+        ("LayerComp", 2048, "MainId"),
+        ("LayerCompManager", 1024, "MainId"),
+        ("LayerThumbnail", 0, "MainId"),
+        ("Mipmap", 0, "MainId"),
+        ("MipmapInfo", 0, "MainId"),
+        ("Offscreen", 0, "MainId"),
+        ("CanvasPreview", 0, "MainId"),
+    ] {
+        // Both identifiers are internal constants, never document strings.
+        let maximum: i64 = connection.query_row(
+            &format!("SELECT coalesce(max({column}), 0) FROM {table}"),
+            [],
+            |row| row.get(0),
+        )?;
+        connection.execute(
+            "INSERT INTO ElemScheme (TableName, ElemType, MaxIndex) VALUES (?1, ?2, ?3)",
+            params![table, element_type, maximum],
+        )?;
+    }
+    Ok(())
 }
 
 fn uuid(id: u64) -> [u8; 16] {
@@ -707,6 +741,50 @@ mod tests {
             color.repeat(width as usize * height as usize),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn generated_document_can_allocate_a_new_raster_without_reusing_ids() {
+        let mut builder = RasterDocumentBuilder::new(1, 1, Limits::default()).unwrap();
+        let original = builder
+            .add_layer(
+                solid(1, 1, [0, 0, 0, 255]),
+                RasterLayerOptions::new("source"),
+            )
+            .unwrap();
+        let mut clip = ClipFile::open(Cursor::new(builder.build().unwrap())).unwrap();
+        let mut writer = clip.writer().unwrap();
+        let cloned = writer
+            .clone_raster_layer_from_template_image(
+                original,
+                2,
+                "new layer",
+                solid(1, 1, [255, 255, 255, 255]),
+                Limits::default(),
+            )
+            .unwrap();
+        assert!(cloned > original);
+        for table in [
+            "Layer",
+            "Mipmap",
+            "MipmapInfo",
+            "Offscreen",
+            "LayerThumbnail",
+        ] {
+            let sql = format!(
+                "SELECT count(*) = count(DISTINCT MainId), max(MainId), \
+                 (SELECT MaxIndex FROM ElemScheme WHERE TableName = ?1) FROM {table}"
+            );
+            let (unique, maximum, counter): (bool, i64, i64) = writer
+                .database()
+                .connection()
+                .query_row(&sql, [table], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+            assert!(unique, "duplicate MainId in {table}");
+            assert!(counter >= maximum, "stale {table} high-water mark");
+        }
     }
 
     #[test]

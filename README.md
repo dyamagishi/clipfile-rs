@@ -34,6 +34,8 @@ Implemented:
 - bounded UTF-8 text-layer content with opaque per-object attributes; and
 - bounded correction-layer decoding for all nine observed adjustment kinds,
   with raw payload preservation; and
+- bounded layer-effect and canvas color-profile metadata with raw-value
+  preservation; and
 - optional timeline, generic primary and double-precision secondary
   action-mixer curves, image-cel selection, audio/play-time curve decoding,
   and typed inline track values; and
@@ -68,6 +70,8 @@ log](docs/open-questions.md).
 
 [The raster building guide](docs/building.md) covers template-free document
 creation and the clip-file interoperability checks.
+[The experimental compositing guide](docs/compositing.md) covers the unreleased
+`render` feature, strict cached-canvas API, and bounded CSP validation scope.
 
 ## Installation
 
@@ -191,6 +195,21 @@ hue/saturation/luminosity, color balance, reverse gradient, posterization,
 threshold, and gradient map. Raw fixed-point words and the complete source
 payload remain available, and future kind values use an opaque bounded
 fallback.
+
+`Database::layer_color_effect` reads enabled main/sub color words, and
+`layer_effects` preserves versioned effect sections with typed outer-edge,
+watercolor, tone, texture and line views. `line_extraction_precision_raw` reads
+the separate precision selector without normalizing unknown values.
+`line_extraction_precision_flag_raw` retains its separate initialization flag.
+`LayerEffects::line_posterization_points_raw` borrows variable-length line
+posterization nodes as input-position/output-density pairs, preserving unknown
+words and empty lists independently of rendering support.
+`canvas_color_settings` reads bounded profile names/ICC bytes, raw proof
+selectors and opaque color-adjustment payloads without looking up host profiles
+or applying a transform. `simulation_intent()` interprets CSP's canonical
+selectors through `ProofRenderingIntent`; raw values remain available.
+Experimental pixel evaluation and its known failures
+are described in [compositing.md](docs/compositing.md).
 
 The `animation` feature reads validated timeline ranges and resolves tracks to
 their layer UUIDs. It validates the complete `FirstTrack` / `TrackNextIndex`
