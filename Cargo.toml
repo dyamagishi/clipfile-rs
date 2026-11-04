@@ -37,7 +37,6 @@ build = ["write", "image"]
 [dev-dependencies]
 glob = "0.3"
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10.9"
 
 [package.metadata.docs.rs]
 all-features = true

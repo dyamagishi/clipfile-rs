@@ -319,7 +319,9 @@ impl RasterDocumentBuilder {
                 &hex_uuid[18..22],
                 &hex_uuid[22..]
             );
-            connection.execute("INSERT INTO Layer (_PW_ID,MainId,CanvasId,LayerName,LayerType,LayerLock,LayerClip,LayerMasking,LayerOffsetX,LayerOffsetY,LayerRenderOffscrOffsetX,LayerRenderOffscrOffsetY,LayerMaskOffsetX,LayerMaskOffsetY,LayerMaskOffscrOffsetX,LayerMaskOffscrOffsetY,LayerOpacity,LayerComposite,LayerUsePaletteColor,LayerNoticeablePaletteColor,LayerPaletteRed,LayerPaletteGreen,LayerPaletteBlue,LayerFolder,LayerVisibility,LayerSelect,LayerNextIndex,LayerFirstChildIndex,LayerUuid,LayerRenderMipmap,LayerLayerMaskMipmap,LayerRenderThumbnail,LayerLayerMaskThumbnail) VALUES (?1,?2,2,?3,?4,0,0,?5,?6,?7,?8,?9,?8,?9,0,0,?10,0,0,0,0,0,0,?11,1,?12,?13,?14,?15,?2,0,?2,0)", params![index as i64 + 1,id,node.name,if index==0 {256} else {i64::from(!folder)},if folder {32} else {0},node.offset.0,node.offset.1,-i64::from(node.offset.0),-i64::from(node.offset.1),node.opacity,i64::from(folder),i64::from(!folder && id==current),next,first,uuid_text])?;
+            // Positive offsets are embedded in storage; negative offsets move
+            // the unshifted cache when it is projected onto the canvas.
+            connection.execute("INSERT INTO Layer (_PW_ID,MainId,CanvasId,LayerName,LayerType,LayerLock,LayerClip,LayerMasking,LayerOffsetX,LayerOffsetY,LayerRenderOffscrOffsetX,LayerRenderOffscrOffsetY,LayerMaskOffsetX,LayerMaskOffsetY,LayerMaskOffscrOffsetX,LayerMaskOffscrOffsetY,LayerOpacity,LayerComposite,LayerUsePaletteColor,LayerNoticeablePaletteColor,LayerPaletteRed,LayerPaletteGreen,LayerPaletteBlue,LayerFolder,LayerVisibility,LayerSelect,LayerNextIndex,LayerFirstChildIndex,LayerUuid,LayerRenderMipmap,LayerLayerMaskMipmap,LayerRenderThumbnail,LayerLayerMaskThumbnail) VALUES (?1,?2,2,?3,?4,0,0,?5,?6,?7,?16,?17,?8,?9,0,0,?10,0,0,0,0,0,0,?11,1,?12,?13,?14,?15,?2,0,?2,0)", params![index as i64 + 1,id,node.name,if index==0 {256} else {i64::from(!folder)},if folder {32} else {0},node.offset.0,node.offset.1,-i64::from(node.offset.0),-i64::from(node.offset.1),node.opacity,i64::from(folder),i64::from(!folder && id==current),next,first,uuid_text,-i64::from(node.offset.0.max(0)),-i64::from(node.offset.1.max(0))])?;
             let blank;
             let image = if index == 0 {
                 &composite
@@ -744,6 +746,24 @@ mod tests {
     }
 
     #[test]
+    fn generated_layers_explicitly_disable_effect_metadata() {
+        let mut builder = RasterDocumentBuilder::new(1, 1, Limits::default()).unwrap();
+        let folder = builder.add_folder("folder", None, 256).unwrap();
+        let mut options = RasterLayerOptions::new("raster");
+        options.parent = Some(folder);
+        builder
+            .add_layer(solid(1, 1, [10, 20, 30, 255]), options)
+            .unwrap();
+        let mut clip = ClipFile::open(Cursor::new(builder.build().unwrap())).unwrap();
+        let database = clip.open_database().unwrap();
+        let inactive: i64 = database.connection().query_row(
+            "SELECT count(*) FROM Layer WHERE LayerEffectAttached = 0 AND LayerEffectHas1_0_19 = 0",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(inactive, 3); // root, folder and raster
+    }
+
+    #[test]
     fn generated_document_can_allocate_a_new_raster_without_reusing_ids() {
         let mut builder = RasterDocumentBuilder::new(1, 1, Limits::default()).unwrap();
         let original = builder
@@ -808,7 +828,8 @@ mod tests {
         assert_eq!(&raster.pixels()[4 * 264..4 * 265], &[1, 1, 73, 128]);
         assert_eq!(&raster.pixels()[..4], &[255, 255, 255, 0]);
         let row=database.connection().query_row("SELECT LayerOffsetX,LayerOffsetY,LayerOpacity,LayerRenderOffscrOffsetX,LayerRenderOffscrOffsetY FROM Layer WHERE MainId=?1",params![id],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?))).unwrap();
-        assert_eq!(row, (3, -2, 77, -3, 2));
+        // The negative Y offset is applied at render time, not cancelled.
+        assert_eq!(row, (3, -2, 77, -3, 0));
         let chunks = clip.chunks().collect::<Result<Vec<_>>>().unwrap();
         for chunk in chunks
             .iter()

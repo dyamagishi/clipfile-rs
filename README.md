@@ -69,7 +69,7 @@ the core format model. Unresolved details are tracked in [the open-questions
 log](docs/open-questions.md).
 
 [The raster building guide](docs/building.md) covers template-free document
-creation and the clip-file interoperability checks.
+creation and the self-contained generation tests.
 [The experimental compositing guide](docs/compositing.md) covers the unreleased
 `render` feature, strict cached-canvas API, and bounded CSP validation scope.
 

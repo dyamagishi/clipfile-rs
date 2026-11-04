@@ -43,9 +43,9 @@ Supported:
   create-new output semantics.
 
 `None` as a parent means the root; folder IDs must come from the same builder.
-Children are stacked bottom-to-top in insertion order. Images are placed in a
-storage region matching clip-file's offset conventions. The canvas clips the
-displayed result; negative offsets retain the needed extra storage extent.
+Children are stacked bottom-to-top in insertion order.
+格納領域には正のオフセットを埋め込み、負のオフセットは描画時に適用して
+キャンバス端で切り取ります。他実装とのraw metadataの同値は保証しません。
 
 Lower mipmap levels use absent external IDs (derived cache metadata), following
 the Python implementation. Thumbnails use image-rs Lanczos resizing. Transparent
@@ -74,10 +74,10 @@ without canvas size follows clip-file's 1024×768 default. The example discovers
 version-2 `layers`/`folders` metadata, including `source_opacity`, nested folder
 paths, and optional declared image sizes. JSON dependencies are example-only.
 
-Default directory discovery skips `combine*.png` and preserves clip-file's
-legacy ordering for `layer_tiles`, `layer_grid`, `layer_labels`, `layer_markers`.
-Remaining files use name or natural order. Output paths must be new and their
-parent directory must already exist.
+ディレクトリ内のPNGは `--pattern` に一致するファイルをすべて対象にし、
+`--order name`（既定）または `--order natural` の順に並べます。
+`combine*.png` や `layer_tiles.png` などのファイル名にも特別な扱いはありません。
+出力先は未作成のパスで、親ディレクトリが存在している必要があります。
 
 ## Provenance and verification
 
@@ -92,24 +92,28 @@ padding, positive/negative offsets, checksums, duplicate names, nested folders,
 empty documents, preview overrides, limits, parent validity, non-overwriting
 output, and subsequent editing with `ClipWriter`.
 
-The optional independent oracle creates documents with both builders and decodes
-both using the existing Python reconstructor. It compares layer/tree/position/
-opacity metadata and every reconstructed RGBA byte across 10 cases: single PNG,
-flat stack, positioned layers, opacity, nested folders, mixed dimensions/natural
-ordering, negative partial-alpha offsets, explicit dimensions, preview override,
-and glob filtering.
+検証用PNGとmetadata JSONはRustテスト内で一時ディレクトリに生成します。
+別リポジトリ、Python環境、外部の作例画像を取得する必要はありません。
+CLI回帰テストは単一PNG、フラットなスタック、位置と不透明度、入れ子の
+フォルダー、異なる画像サイズと自然順、負のオフセット、明示キャンバスサイズ、
+プレビュー置換、glob選択を確認します。`render`有効時には、CLIで生成した
+単一・混在サイズ・位置と不透明度・入れ子フォルダーの文書を描画し、
+プレビューを参照せず固定期待RGBAで全画素を照合します。
+さらに通常の名前順とファイル名に
+特別な扱いがないことも確認します。
 
 ```console
-cargo build --all-features --examples
-uv run --project ../clip-file python tests/compare_python_builder.py --python-repo ../clip-file
+cargo test --all-features --lib --tests --examples
 ```
 
-This checks generated raster-document interoperability. The new Rust-generated
-files were initially checked without a CSP reopen/resave pass. Subsequent
-synthetic calibration in CSP 5.1.5 EX confirmed PNG input retention and
-save/reopen export stability for the measured raster cases. Adding a mask or
-folder exposed missing `ElemScheme` allocation high-water marks; the builder
-now initializes those marks from its generated rows. A CSP mask/folder edit
-round trip was checked for unique IDs and updated counters after this fix.
-These checks do not establish arbitrary vector/text/animation object creation
-or full CSP compositing parity.
+上記の内部テストは、生成処理と読戻しの回帰を検証します。CSPによる
+相互運用性の確認は、以下の過去の実機検証とは区別します。
+
+Rust生成ファイルは、当初CSPで開き直して再保存せずに確認していました。
+その後のCSP 5.1.5 EXによる合成画像の実機検証では、計測したラスターデータで
+PNG入力の保持と保存・再オープン後の書き出し安定性を確認しました。
+マスクやフォルダーの追加時には`ElemScheme`の割り当て上限値の不足が判明し、
+生成した行から上限値を初期化するよう修正しています。その修正後、CSPで
+マスク・フォルダーを編集する往復操作についてIDの一意性とカウンター更新を
+確認しました。これらの確認は、任意のベクター・テキスト・アニメーションの
+生成や、CSPとの完全な合成互換性を保証するものではありません。

@@ -117,7 +117,11 @@ fn sort_part(part: &str, digits: bool) -> (u8, String) {
 }
 
 fn main() -> Result<(), AnyError> {
-    let mut args = env::args_os().skip(1);
+    run(env::args_os().skip(1))
+}
+
+fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), AnyError> {
+    let mut args = args.into_iter();
     let source = PathBuf::from(args.next().ok_or(USAGE)?);
     let output = PathBuf::from(args.next().ok_or(USAGE)?);
     let mut canvas = None;
@@ -253,13 +257,6 @@ fn main() -> Result<(), AnyError> {
                 && path
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
-                && (pattern != "*.png"
-                    || !path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_lowercase()
-                        .starts_with("combine"))
         });
         paths.sort_by_key(|path| {
             if order == "natural" {
@@ -274,22 +271,7 @@ fn main() -> Result<(), AnyError> {
                 )]
             }
         });
-        let mut preferred = Vec::new();
-        for name in [
-            "layer_tiles.png",
-            "layer_grid.png",
-            "layer_labels.png",
-            "layer_markers.png",
-        ] {
-            if let Some(index) = paths
-                .iter()
-                .position(|path| path.file_name().is_some_and(|file| file == name))
-            {
-                preferred.push(paths.remove(index));
-            }
-        }
-        preferred.extend(paths);
-        inputs = preferred
+        inputs = paths
             .into_iter()
             .map(|path| Input {
                 path,
@@ -358,4 +340,270 @@ fn main() -> Result<(), AnyError> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipfile::{ClipFile, Document};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = env::temp_dir().join(format!(
+                "clipfile-cli-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn png(&self, name: &str, width: u32, height: u32, color: [u8; 4]) {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            image::RgbaImage::from_pixel(width, height, image::Rgba(color))
+                .save(path)
+                .unwrap();
+        }
+        fn build(
+            &self,
+            source: &str,
+            output: &str,
+            options: &[&str],
+        ) -> (ClipFile<std::fs::File>, Document) {
+            let args = [
+                self.0.join(source).into_os_string(),
+                self.0.join(output).into_os_string(),
+            ]
+            .into_iter()
+            .chain(options.iter().map(std::ffi::OsString::from));
+            run(args).unwrap();
+            let mut clip =
+                ClipFile::open(std::fs::File::open(self.0.join(output)).unwrap()).unwrap();
+            let document = clip.read_document().unwrap();
+            (clip, document)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn names(document: &Document) -> Vec<&str> {
+        document
+            .layers()
+            .iter()
+            .skip(1)
+            .map(|layer| layer.name().unwrap())
+            .collect()
+    }
+    fn canvas(document: &Document) -> (f64, f64) {
+        let canvas = &document.canvases()[0];
+        (canvas.width(), canvas.height())
+    }
+
+    #[cfg(feature = "render")]
+    fn assert_render(
+        clip: &mut ClipFile<std::fs::File>,
+        document: &Document,
+        expected: &[[u8; 4]],
+    ) {
+        let result = clip
+            .render_canvas(
+                document.canvases()[0].id(),
+                clipfile::RenderOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            (result.image.width() as f64, result.image.height() as f64),
+            canvas(document)
+        );
+        assert_eq!(result.image.pixels(), expected.concat());
+    }
+
+    #[test]
+    fn directory_discovery_respects_name_natural_and_glob_without_special_names() {
+        let f = Fixture::new();
+        for name in [
+            "layer_tiles.png",
+            "layer_grid.png",
+            "combine.png",
+            "c10.png",
+            "c2.png",
+            "c1.png",
+        ] {
+            f.png(name, 2, 3, [1, 2, 3, 255]);
+        }
+        let (_, d) = f.build(".", "name.clip", &[]);
+        assert_eq!(
+            names(&d),
+            ["c1", "c10", "c2", "combine", "layer_grid", "layer_tiles"]
+        );
+        let (_, d) = f.build(".", "natural.clip", &["--order", "natural"]);
+        assert_eq!(
+            names(&d),
+            ["c1", "c2", "c10", "combine", "layer_grid", "layer_tiles"]
+        );
+        let (_, d) = f.build(".", "pattern.clip", &["--pattern", "c1*.png"]);
+        assert_eq!(names(&d), ["c1", "c10"]);
+    }
+
+    #[test]
+    fn single_mixed_dimensions_and_preview_override() {
+        let f = Fixture::new();
+        f.png("c2.png", 3, 2, [11, 22, 33, 255]);
+        f.png("c10.png", 1, 3, [44, 55, 66, 128]);
+        let (mut clip, d) = f.build("c2.png", "single.clip", &[]);
+        assert_eq!(canvas(&d), (3.0, 2.0));
+        assert_eq!(names(&d), ["layer_01"]);
+        #[cfg(feature = "render")]
+        assert_render(&mut clip, &d, &[[11, 22, 33, 255]; 6]);
+        let db = clip.open_database().unwrap();
+        let source = db.layer_raster_source(d.layers()[1].id()).unwrap().unwrap();
+        let decoded = clip.decode_raster(&db, &source).unwrap();
+        assert_eq!(&decoded.pixels()[..4], &[11, 22, 33, 255]);
+        #[allow(unused_mut, unused_variables)]
+        let (mut clip, d) = f.build(".", "mixed.clip", &["--order", "natural"]);
+        assert_eq!(canvas(&d), (3.0, 3.0));
+        assert_eq!(names(&d), ["c2", "c10"]);
+        // 不透明な下層11/22/33に上層44/55/66をalpha128/255で重ねる。
+        // 各色は round((下層 * 127 + 上層 * 128) / 255) = 28/39/50。
+        // 入力範囲外は透明白、上層だけの座標は入力RGBAを保持する。
+        #[cfg(feature = "render")]
+        assert_render(
+            &mut clip,
+            &d,
+            &[
+                [28, 39, 50, 255],
+                [11, 22, 33, 255],
+                [11, 22, 33, 255],
+                [28, 39, 50, 255],
+                [11, 22, 33, 255],
+                [11, 22, 33, 255],
+                [44, 55, 66, 128],
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+            ],
+        );
+        f.png("preview.png", 2, 1, [70, 80, 90, 255]);
+        let preview_path = f.0.join("preview.png");
+        let (mut clip, d) = f.build(
+            "c2.png",
+            "preview.clip",
+            &[
+                "--canvas-size",
+                "2x3",
+                "--preview",
+                preview_path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(canvas(&d), (2.0, 3.0));
+        #[cfg(feature = "render")]
+        assert_render(
+            &mut clip,
+            &d,
+            &[
+                [11, 22, 33, 255],
+                [11, 22, 33, 255],
+                [11, 22, 33, 255],
+                [11, 22, 33, 255],
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+            ],
+        );
+        let preview = clip
+            .open_database()
+            .unwrap()
+            .canvas_preview(d.canvases()[0].id(), Limits::default())
+            .unwrap()
+            .unwrap();
+        let decoded = image::load_from_memory(preview.data())
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.into_raw(), [70, 80, 90, 255].repeat(2));
+    }
+
+    #[test]
+    fn legacy_metadata_offsets_opacity_and_explicit_canvas() {
+        let f = Fixture::new();
+        f.png("a.png", 3, 2, [90, 60, 30, 128]);
+        std::fs::write(f.0.join("metadata.json"), r#"{"CANVAS_SIZE":[3,3],"a.png":{"size":[3,2],"offset":[-2,1],"source_opacity":77,"opacity":200}}"#).unwrap();
+        let (mut clip, d) = f.build(".", "metadata.clip", &[]);
+        assert_eq!(canvas(&d), (3.0, 3.0));
+        let db = clip.open_database().unwrap();
+        let row: (i64, i64, i64) = db
+            .connection()
+            .query_row(
+                "SELECT LayerOffsetX,LayerOffsetY,LayerOpacity FROM Layer WHERE LayerName='a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (-2, 1, 77));
+        // alpha = floor(128 * 77 / 256) = 38。
+        #[cfg(feature = "render")]
+        assert_render(
+            &mut clip,
+            &d,
+            &[
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+                [90, 60, 30, 38],
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+                [90, 60, 30, 38],
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+            ],
+        );
+        #[allow(unused_mut, unused_variables)]
+        let (mut clip, d) = f.build(".", "explicit.clip", &["--canvas-size", "2x2"]);
+        assert_eq!(canvas(&d), (2.0, 2.0));
+        #[cfg(feature = "render")]
+        assert_render(
+            &mut clip,
+            &d,
+            &[
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+                [90, 60, 30, 38],
+                [255, 255, 255, 0],
+            ],
+        );
+    }
+
+    #[test]
+    fn nested_metadata_folder_paths_and_links() {
+        let f = Fixture::new();
+        f.png("outer/inner/a.png", 2, 2, [10, 20, 30, 255]);
+        std::fs::write(f.0.join("metadata.json"), r#"{"version":2,"canvas_size":[3,2],"folders":[{"id":1,"name":"Outer","slug":"outer","opacity":128},{"id":2,"name":"Inner","slug":"inner","parent_id":1}],"layers":[{"file":"a.png","folder_id":2,"offset":[1,-1],"opacity":154}]}"#).unwrap();
+        #[allow(unused_mut, unused_variables)]
+        let (mut clip, d) = f.build(".", "nested.clip", &[]);
+        assert_eq!(canvas(&d), (3.0, 2.0));
+        // alpha = floor(floor(255 * 154 / 256) * 128 / 256) = 76。
+        #[cfg(feature = "render")]
+        assert_render(
+            &mut clip,
+            &d,
+            &[
+                [255, 255, 255, 0],
+                [10, 20, 30, 76],
+                [10, 20, 30, 76],
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+                [255, 255, 255, 0],
+            ],
+        );
+        assert_eq!(names(&d), ["Outer", "Inner", "a"]);
+        let layers = d.layers();
+        for pair in layers.windows(2) {
+            assert_eq!(pair[0].first_child_id(), Some(pair[1].id()));
+        }
+        assert_eq!(layers[1].opacity_fraction(), 0.5);
+        assert_eq!(layers[3].opacity_fraction(), 154.0 / 256.0);
+    }
 }

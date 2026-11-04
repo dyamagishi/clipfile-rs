@@ -40,6 +40,8 @@ CREATE TABLE Layer (
  LayerNextIndex INTEGER, LayerFirstChildIndex INTEGER, LayerUuid TEXT,
  LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerRenderThumbnail INTEGER,
  LayerLayerMaskThumbnail INTEGER, UsePreviewColorType, UsePreviewMaskColorType,
+ LayerEffectAttached INTEGER NOT NULL DEFAULT 0,
+ LayerEffectHas1_0_19 INTEGER NOT NULL DEFAULT 0,
  EffectRangeType, DraftLayer, FilterLayerV132, FilterLayerColorMixingInfo,
  GradationFillColorMixingInfo, LightTableInfo BLOB
 );

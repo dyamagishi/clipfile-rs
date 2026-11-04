@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- 実験的な `render` feature と `render_canvas`、描画設定・リソース報告API。
+  保存済みキャッシュからの静止画合成を行い、未対応状態は明示的に拒否する。
+- raw値と制限を保持する色設定・レイヤー効果metadata API、および明示的な
+  RGB/CMYK ICC変換API。CSPとの互換性の実測範囲は合成ガイドに記載する。
 - Typed line-extraction controls and saved precision selectors, plus measured
   RGB8 raster evaluation for width adjustments 0 through 5, optional
   posterization with 1 through 8 bounded nodes and the default variant. A
@@ -20,11 +24,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   metadata, thumbnails, and generated or explicit PNG previews.
 - PNG/directory `build_raster` example supporting clip-file legacy/version-2
   metadata, canvas sizing, name/natural ordering, and glob filtering.
-- Synthetic builder regressions and an optional independent Python-builder
-  interoperability oracle covering ten generation cases.
+- 外部ファイルや別リポジトリを必要としない、生成データによるbuilder・CLI・
+  公開canvas合成APIの回帰テスト。
+
+### Changed
+
+- `build_raster` のディレクトリ入力は指定した名前順・自然順とglobに従う。
+  特定のファイル名の優先や `combine*.png` の暗黙の除外を廃止した。
+- 外部CSP corpusのignored testとPython-builder比較スクリプトを廃止した。
+  通常の回帰検証は内部で入力を生成し、過去のCSP実測記録とは区別する。
 
 ### Fixed
 
+- builderが効果なしのmetadataを明示するようにし、生成した文書を厳密な
+  `render_canvas` で読めない問題を修正した。
+- builderの負の配置座標がrender cacheのオフセットで相殺される問題を修正した。
 - Animation reading now selects tracks through the requested timeline's
   `FirstTrack` chain instead of requiring every track in its bank to belong to
   that timeline. Independent timelines sharing a bank no longer fail validation.

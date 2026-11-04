@@ -3,6 +3,11 @@
 The `render` feature adds `ClipFile::render_canvas(canvas_id, RenderOptions)`.
 It is unreleased; use this checkout or a pinned Git dependency while it is being
 calibrated, rather than the published 1.1.0 crate.
+
+本書に記載したCSP比較の件数・精度は過去の実測記録であり、現在のソースで
+再検証した結果ではない。現行の通常テストは外部データを取得せず、内部生成入力を
+用いて回帰を検出する。CSP出力との新たな同等性を保証するものではない。
+
 It reads the saved leaf caches, measured fill primitives and layer tree; it does not extract the embedded
 preview or reuse the root cache as its answer. `image` additionally enables PNG
 export through `export_canvas`:
@@ -31,9 +36,9 @@ limit, and explicit paper omission. `PaperPolicy::Document` is the default.
 Plain paper fills with measured byte-replicated RGB settings are generated
 from the saved paper-color fields; unknown fill settings are rejected.
 
-## Current validation boundary
+## 過去のCSP実測範囲
 
-The independently reviewed finite matrix passes all 707 declared conditions
+The independently reviewed finite matrix passed all 707 declared conditions
 against synthetic documents saved and exported in CSP 5.1.5 EX, at eight-bit
 RGB with transparency enabled, 100% scale and no ICC conversion/embedding.
 The retained corpus contains 345 snapshots: 332 pixel comparisons and 13
@@ -1279,11 +1284,12 @@ darker/lighter-color comparison, and asymmetric hard-mix pairs `(128,127)` and
 `(127,128)`. These are numerical observations from the stated CSP configuration;
 they are not an official file-format specification.
 
-The external Rust harness is documented in [development.md](development.md).
-It binds immutable inputs/references and the renderer executable by SHA-256,
-checks the declared saved layer settings, and compares every RGBA component.
-Only mutually zero-alpha RGB is exempt. No artwork, image fixture, acquisition
-script, absolute corpus path or private hash belongs in this repository.
+現在の回帰検証は、[開発手順](development.md)に記載した内部生成データによる
+通常のRustテストで行う。外部manifest・画像・rendererに依存するRust harnessと
+別リポジトリに依存するPython比較スクリプトは廃止した。
+本書のCSP比較件数・精度は過去の実測記録であり、現在のソースで再実行した結果ではない。
+内部テストは実装の回帰を検出するもので、CSPの画素出力との同等性を新たに証明しない。
+作品、画像fixture、採取スクリプト、corpusの絶対パスや非公開hashはリポジトリへ含めない。
 External references must follow native UI cache invalidation. Patching a child
 mode in a file and toggling only its parent can leave an obsolete compound
 cache; native child-mode changes and child visibility changes are checked
