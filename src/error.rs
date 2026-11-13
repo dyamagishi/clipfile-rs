@@ -4,6 +4,8 @@ use std::{error, fmt, io};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The caller cancelled an operation.
+    Cancelled,
     /// An underlying I/O operation failed.
     Io(io::Error),
     /// The root `CSFCHUNK` signature was not present.
@@ -189,6 +191,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => formatter.write_str("operation cancelled"),
             Self::Io(error) => write!(formatter, "I/O error: {error}"),
             Self::InvalidMagic(magic) => {
                 write!(formatter, "invalid CLIP magic: {magic:?}")

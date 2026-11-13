@@ -52,13 +52,13 @@ macOSではC compilerとSDK、Linuxでは対応するC build toolchainを確認�
 
 ```console
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-rustup toolchain install 1.85.0 --profile minimal
+rustup toolchain install 1.89.0 --profile minimal
 cargo +stable --version
 rustc +stable --version
 cargo +stable fmt --all --check
 cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +stable test --workspace --all-targets --all-features --locked
-cargo +1.85.0 test --workspace --all-targets --all-features --locked
+cargo +1.89.0 test --workspace --all-targets --all-features --locked
 cargo +stable doc --workspace --all-features --no-deps
 cargo +stable package -p clipfile --locked
 cargo +stable package -p clipfile-svg --locked

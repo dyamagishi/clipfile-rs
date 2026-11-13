@@ -6444,7 +6444,7 @@ mod tests {
             &100.0_f64.to_bits().to_be_bytes(),
         );
 
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE TimeLine (

@@ -2,7 +2,7 @@
 name = "clipfile-svg"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Loss-aware streaming SVG adapter for clipfile vector data"
 documentation = "https://docs.rs/clipfile-svg"
 homepage = "https://github.com/Aodaruma/clipfile-rs"

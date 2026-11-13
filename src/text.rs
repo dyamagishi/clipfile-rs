@@ -1362,7 +1362,7 @@ mod tests {
             offset
         }
 
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE Layer (

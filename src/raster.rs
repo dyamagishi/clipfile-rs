@@ -2908,6 +2908,290 @@ impl Database {
     }
 }
 
+/// A rectangle in a nearest-neighbour scaled view of a raster.
+/// Coordinates map to original pixels using `floor(coordinate * original / level)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RasterRegion {
+    /// Width of the complete scaled view (at most the original width).
+    pub level_width: u32,
+    /// Height of the complete scaled view (at most the original height).
+    pub level_height: u32,
+    /// Left coordinate in the scaled view.
+    pub x: u32,
+    /// Top coordinate in the scaled view.
+    pub y: u32,
+    /// Requested output width.
+    pub width: u32,
+    /// Requested output height.
+    pub height: u32,
+}
+
+impl<R: Read + Seek> ClipFile<R> {
+    /// Decodes only tiles sampled by a scaled rectangle, returning RGBA8 pixels.
+    ///
+    /// `max_working_bytes` bounds output, block-index storage, one native tile,
+    /// one converted tile, two bounded identifiers, and 128 KiB of decoder scratch. Existing source,
+    /// database, reader storage and allocator overhead are excluded. No full
+    /// raster pixel buffer is allocated. Parser block counts are limited before
+    /// reading the external body. Cancellation is checked before metadata work,
+    /// each tile, each decompression read (at most 8 KiB), and each output row.
+    /// For cancellation during metadata I/O, also use a cancellable reader.
+    pub fn decode_raster_region(
+        &mut self,
+        database: &Database,
+        source: &RasterSource,
+        region: RasterRegion,
+        max_working_bytes: u64,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<RasterImage> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let a = source.attributes();
+        validate_dimensions(a, self.limits.max_canvas_dimension())?;
+        let format = pixel_format(a.packing())?;
+        if region.width == 0
+            || region.height == 0
+            || region.level_width == 0
+            || region.level_height == 0
+            || region.level_width > a.bitmap_width
+            || region.level_height > a.bitmap_height
+            || region
+                .x
+                .checked_add(region.width)
+                .is_none_or(|v| v > region.level_width)
+            || region
+                .y
+                .checked_add(region.height)
+                .is_none_or(|v| v > region.level_height)
+        {
+            return invalid_raster("region is outside the scaled raster".to_owned());
+        }
+        let packing = a.packing();
+        if a.block_grid_width != a.bitmap_width.div_ceil(packing.block_width())
+            || a.block_grid_height != a.bitmap_height.div_ceil(packing.block_height())
+        {
+            return invalid_raster("tile grid does not cover the raster exactly".to_owned());
+        }
+        let count = u64::from(a.block_grid_width) * u64::from(a.block_grid_height);
+        let output = u64::from(region.width)
+            .checked_mul(u64::from(region.height))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(Error::OffsetOverflow)?;
+        let area = u64::from(packing.block_width()) * u64::from(packing.block_height());
+        let native = area
+            .checked_mul(u64::from(packing.total_channels()))
+            .ok_or(Error::OffsetOverflow)?;
+        let converted_bytes = area
+            .checked_mul(format.bytes_per_pixel())
+            .ok_or(Error::OffsetOverflow)?;
+        let working = count
+            .checked_mul(256)
+            .and_then(|v| v.checked_add(output))
+            .and_then(|v| v.checked_add(native))
+            .and_then(|v| v.checked_add(converted_bytes))
+            .and_then(|v| v.checked_add(self.limits.max_identifier_size().checked_mul(2)?))
+            .and_then(|v| v.checked_add(128 * 1024))
+            .ok_or(Error::OffsetOverflow)?;
+        for (resource, value, limit) in [
+            ("region working bytes", working, max_working_bytes),
+            (
+                "decoded raster bytes",
+                output,
+                self.limits.max_raster_bytes(),
+            ),
+            (
+                "decompressed block size",
+                native,
+                self.limits.max_decompressed_block_size(),
+            ),
+        ] {
+            if value > limit {
+                return Err(Error::LimitExceeded {
+                    resource,
+                    value,
+                    limit,
+                });
+            }
+        }
+        let fill = if a.default_fill() == 0 { 0 } else { 255 };
+        let mut image = RasterImage {
+            width: region.width,
+            height: region.height,
+            format: PixelFormat::Rgba8,
+            state: RasterDataState::MissingReference,
+            pixels: vec![fill; usize::try_from(output).map_err(|_| Error::OffsetOverflow)?],
+        };
+        if format == PixelFormat::Gray8 {
+            for p in image.pixels.chunks_exact_mut(4) {
+                p[3] = 255;
+            }
+        }
+        let Some(identifier) = source.external_identifier() else {
+            return Ok(image);
+        };
+        let Some(record) = database.external_chunk(identifier)? else {
+            image.state = RasterDataState::MissingExternalChunk;
+            return Ok(image);
+        };
+        let chunk = self.chunk_at_offset(record.offset())?;
+        if chunk.kind() != ChunkKind::External {
+            return invalid_raster("external index does not point to CHNKExta".to_owned());
+        }
+        let object = self.inspect_external_chunk(&chunk)?;
+        if object.header().identifier() != identifier {
+            return invalid_raster("external identifier mismatch".to_owned());
+        }
+        if object.body() != ExternalBody::BlockData {
+            return Err(Error::UnsupportedRaster {
+                reason: "raster reference is not block data".to_owned(),
+            });
+        }
+        let old_limits = self.limits;
+        self.limits = self
+            .limits
+            .with_max_blocks_per_external(count.min(self.limits.max_blocks_per_external()));
+        let blocks = self.read_block_data(&object);
+        self.limits = old_limits;
+        let blocks = blocks?;
+        if blocks.blocks().len() as u64 != count {
+            return invalid_raster("block count differs from tile grid".to_owned());
+        }
+        let mut seen = vec![false; blocks.blocks().len()];
+        let scaled_start = |origin: u32, level: u32, original: u32| -> u32 {
+            (u64::from(origin) * u64::from(level)).div_ceil(u64::from(original)) as u32
+        };
+        for block in blocks.blocks() {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let slot =
+                seen.get_mut(block.index() as usize)
+                    .ok_or_else(|| Error::InvalidRaster {
+                        reason: "tile index outside grid".to_owned(),
+                    })?;
+            if *slot {
+                return invalid_raster("duplicate tile index".to_owned());
+            }
+            *slot = true;
+            let ox = (block.index() % a.block_grid_width) * packing.block_width();
+            let oy = (block.index() / a.block_grid_width) * packing.block_height();
+            let x0 = region
+                .x
+                .max(scaled_start(ox, region.level_width, a.bitmap_width));
+            let y0 = region
+                .y
+                .max(scaled_start(oy, region.level_height, a.bitmap_height));
+            let x1 = (region.x + region.width).min(scaled_start(
+                ox.saturating_add(packing.block_width()).min(a.bitmap_width),
+                region.level_width,
+                a.bitmap_width,
+            ));
+            let y1 = (region.y + region.height).min(scaled_start(
+                oy.saturating_add(packing.block_height())
+                    .min(a.bitmap_height),
+                region.level_height,
+                a.bitmap_height,
+            ));
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let Some(payload) = block.payload() else {
+                continue;
+            };
+            let parameters = block.parameters();
+            if parameters.width() != packing.block_width()
+                || parameters.height() != packing.block_height()
+                || u32::from(parameters.channel_count()) != packing.total_channels()
+            {
+                return invalid_raster("tile parameters differ from raster packing".to_owned());
+            }
+            self.reader.seek(SeekFrom::Start(payload.offset()))?;
+            let mut decoder =
+                ZlibDecoder::new(self.reader.by_ref().take(payload.compressed_size()));
+            let mut bytes = vec![0; usize::try_from(native).map_err(|_| Error::OffsetOverflow)?];
+            for chunk in bytes.chunks_mut(8192) {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                decoder.read_exact(chunk)?;
+            }
+            let mut extra = [0];
+            if decoder.read(&mut extra)? != 0 {
+                return invalid_raster("tile exceeds expected decoded size".to_owned());
+            }
+            let tile = DecodedTile {
+                index: 0,
+                parameters,
+                bytes,
+            };
+            let local = OffscreenAttributes {
+                bitmap_width: packing.block_width(),
+                bitmap_height: packing.block_height(),
+                block_grid_width: 1,
+                block_grid_height: 1,
+                packing,
+                default_fill: 0,
+                initial_colors: Vec::new(),
+                block_sizes: Vec::new(),
+            };
+            let mut converted = RasterImage {
+                width: packing.block_width(),
+                height: packing.block_height(),
+                format,
+                state: RasterDataState::Present,
+                pixels: vec![
+                    0;
+                    usize::try_from(area * format.bytes_per_pixel())
+                        .map_err(|_| Error::OffsetOverflow)?
+                ],
+            };
+            copy_tile(&mut converted, &local, &tile)?;
+            for y in y0..y1 {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let sy = (u64::from(y) * u64::from(a.bitmap_height)
+                    / u64::from(region.level_height)) as u32
+                    - oy;
+                for x in x0..x1 {
+                    let sx = (u64::from(x) * u64::from(a.bitmap_width)
+                        / u64::from(region.level_width)) as u32
+                        - ox;
+                    let i = ((u64::from(sy) * u64::from(packing.block_width()) + u64::from(sx))
+                        * format.bytes_per_pixel()) as usize;
+                    let rgba = match format {
+                        PixelFormat::Rgba8 => [
+                            converted.pixels[i],
+                            converted.pixels[i + 1],
+                            converted.pixels[i + 2],
+                            converted.pixels[i + 3],
+                        ],
+                        PixelFormat::Gray8 => [
+                            converted.pixels[i],
+                            converted.pixels[i],
+                            converted.pixels[i],
+                            255,
+                        ],
+                        PixelFormat::GrayAlpha8 => [
+                            converted.pixels[i],
+                            converted.pixels[i],
+                            converted.pixels[i],
+                            converted.pixels[i + 1],
+                        ],
+                    };
+                    let target = ((u64::from(y - region.y) * u64::from(region.width)
+                        + u64::from(x - region.x))
+                        * 4) as usize;
+                    image.pixels[target..target + 4].copy_from_slice(&rgba);
+                }
+            }
+        }
+        image.state = RasterDataState::Present;
+        Ok(image)
+    }
+}
+
 impl<R: Read + Seek> ClipFile<R> {
     /// Decompresses one present block under the configured size limit.
     pub fn decode_tile(&mut self, block: &Block) -> Result<Option<DecodedTile>> {

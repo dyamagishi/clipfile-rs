@@ -4,7 +4,7 @@
 
 - workspace crate: `clipfile 1.1.0`、`clipfile-svg 0.1.0`
 - edition: Rust 2024
-- MSRV: Rust 1.85
+- MSRV: Rust 1.89
 - license: MIT
 - 既定featureの依存: なし
 - `sqlite` feature: `rusqlite` と同梱SQLite（システムのSQLite開発環境は不要）

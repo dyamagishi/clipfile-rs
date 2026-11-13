@@ -1913,7 +1913,7 @@ mod tests {
         let external_chunk_size = 16 + 16 + IDENTIFIER.len() as u64 + body.len() as u64;
         let database_offset = external_offset + external_chunk_size;
 
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE VectorObjectList (

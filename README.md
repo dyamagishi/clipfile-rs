@@ -302,7 +302,7 @@ but coverage of the full format is still incomplete.
 
 ## Development
 
-The minimum supported Rust version is 1.85. CI checks stable Rust on Linux,
+The minimum supported Rust version is 1.89. CI checks stable Rust on Linux,
 Windows, and macOS, as well as the declared MSRV. Contributor and release
 instructions are in [CONTRIBUTING.md](CONTRIBUTING.md) and
 [docs/development.md](docs/development.md).

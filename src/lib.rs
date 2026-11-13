@@ -101,7 +101,8 @@ pub use raster::{
     DecodedTile, Gray8Pixel, Gray8PixelMut, Gray8Pixels, Gray8PixelsMut, GrayAlpha8Pixel,
     GrayAlpha8PixelMut, GrayAlpha8Pixels, GrayAlpha8PixelsMut, OffscreenAttributes, PixelFormat,
     PixelPacking, RasterDataState, RasterImage, RasterPixel, RasterPixelMut, RasterPixels,
-    RasterPixelsMut, RasterSource, Rgba8Pixel, Rgba8PixelMut, Rgba8Pixels, Rgba8PixelsMut,
+    RasterPixelsMut, RasterRegion, RasterSource, Rgba8Pixel, Rgba8PixelMut, Rgba8Pixels,
+    Rgba8PixelsMut,
 };
 #[cfg(feature = "render")]
 pub use render::{CanvasRender, PaperPolicy, RenderOptions, RenderReport};

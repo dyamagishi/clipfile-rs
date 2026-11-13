@@ -211,7 +211,7 @@ impl RasterDocumentBuilder {
     pub fn build(&self) -> Result<Vec<u8>> {
         // Check fixed-size cache allocations before resizing or allocating them.
         check_image_size(512, 512, self.limits)?;
-        let connection = Connection::open_in_memory()?;
+        let mut connection = Connection::open_in_memory()?;
         connection.execute_batch(include_str!("builder_schema.sql"))?;
         let mut comp_info = Vec::new();
         push_u32(&mut comp_info, 8);
@@ -384,7 +384,7 @@ impl RasterDocumentBuilder {
                         ],
                     )?;
                 }
-                if (level == 0 && !folder) || level == 5 {
+                if (level == 0 && (!folder || index == 0)) || level == 5 {
                     check_limit(
                         external.len() as u64 + 4,
                         self.limits.max_top_level_chunks(),
