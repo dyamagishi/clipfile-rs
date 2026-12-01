@@ -23,6 +23,9 @@ flate2 = { version = "1.1.9", optional = true }
 image = { version = "=0.25.10", default-features = false, features = ["png"], optional = true }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "serialize"], optional = true }
 
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
 [features]
 default = []
 sqlite = ["dep:rusqlite"]
@@ -31,6 +34,7 @@ render = ["raster"]
 image = ["raster", "dep:image"]
 animation = ["sqlite", "dep:flate2"]
 timelapse = ["sqlite", "dep:flate2"]
+xdts = ["animation", "dep:serde", "dep:serde_json"]
 write = ["sqlite", "dep:flate2"]
 build = ["write", "image"]
 
@@ -84,6 +88,10 @@ required-features = ["render", "image"]
 [[example]]
 name = "convert_cmyk"
 required-features = ["render", "image"]
+
+[[example]]
+name = "export_xdts"
+required-features = ["xdts"]
 
 [[example]]
 name = "inspect_animation"

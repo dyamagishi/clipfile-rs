@@ -211,6 +211,8 @@ selectors through `ProofRenderingIntent`; raw values remain available.
 Experimental pixel evaluation and its known failures
 are described in [compositing.md](docs/compositing.md).
 
+`xdts` 機能を有効にするとタイムラインを XDTS v5 に出力できます。使い方は [XDTS 出力](examples/README.md#xdts-出力) を参照してください。
+
 The `animation` feature reads validated timeline ranges and resolves tracks to
 their layer UUIDs. It validates the complete `FirstTrack` / `TrackNextIndex`
 chain, bounds zlib expansion, checks the BINC string table and arrays, and

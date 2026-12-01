@@ -863,6 +863,12 @@ pub struct AnimationTrack {
     curves: Vec<AnimationCurve>,
     secondary_curves: Vec<SecondaryAnimationCurve>,
     camera_2d_values: Option<Camera2DTrackValues>,
+    #[cfg(feature = "xdts")]
+    pub(crate) exposure_ranges: Vec<(f64, f64)>,
+    #[cfg(feature = "xdts")]
+    pub(crate) value_map_bytes: usize,
+    #[cfg(feature = "xdts")]
+    pub(crate) dialogue_names: Vec<String>,
 }
 
 impl AnimationTrack {
@@ -1564,9 +1570,9 @@ impl<R: Read + Seek> ClipFile<R> {
         } else {
             timelines[0].clone()
         };
-        Ok(Some(
-            self.read_animation_timeline(database, timeline, limits)?,
-        ))
+        Ok(Some(self.read_animation_timeline(
+            database, timeline, limits, false,
+        )?))
     }
 
     /// Reads one timeline and all tracks in its validated chain.
@@ -1587,9 +1593,34 @@ impl<R: Read + Seek> ClipFile<R> {
         else {
             return Ok(None);
         };
-        Ok(Some(
-            self.read_animation_timeline(database, timeline, limits)?,
-        ))
+        Ok(Some(self.read_animation_timeline(
+            database, timeline, limits, false,
+        )?))
+    }
+
+    #[cfg(feature = "xdts")]
+    pub(crate) fn read_animation_for_xdts(
+        &mut self,
+        database: &Database,
+        timeline_id: Option<i64>,
+        limits: Limits,
+    ) -> Result<Animation> {
+        let timelines = database.timelines(limits)?;
+        let selected_id = match timeline_id {
+            Some(id) => Some(id),
+            None => preferred_timeline_id(database)?,
+        };
+        let timeline = match selected_id {
+            Some(id) => timelines
+                .into_iter()
+                .find(|timeline| timeline.id == id)
+                .ok_or_else(|| animation_error(format!("no timeline with MainId {id}")))?,
+            None => timelines
+                .into_iter()
+                .next()
+                .ok_or_else(|| animation_error("no active timeline to export"))?,
+        };
+        self.read_animation_timeline(database, timeline, limits, true)
     }
 
     fn read_animation_timeline(
@@ -1597,24 +1628,37 @@ impl<R: Read + Seek> ClipFile<R> {
         database: &Database,
         timeline: Timeline,
         limits: Limits,
+        for_xdts: bool,
     ) -> Result<Animation> {
-        let sources = animation_track_sources(database, &timeline, limits)?;
-        let layers = layer_uuid_ids(database, limits)?;
+        let sources = animation_track_sources(database, &timeline, limits, for_xdts)?;
+        let layers = if for_xdts && sources.is_empty() {
+            BTreeMap::new()
+        } else {
+            layer_uuid_ids(database, limits)?
+        };
         let mut tracks = Vec::new();
         let mut animation_tracks = Vec::new();
         let mut total_curve_keys = 0_u64;
         let mut total_value_items = 0_u64;
         let mut total_value_bytes = 0_u64;
         for source in sources {
+            if for_xdts && !matches!(source.kind, 2000 | 2005) {
+                continue;
+            }
             let layer_id = match source.layer_uuid {
-                Some(uuid) => Some(layers.get(&uuid).copied().ok_or_else(|| {
+                Some(uuid) if !for_xdts => Some(layers.get(&uuid).copied().ok_or_else(|| {
                     animation_error(format!(
                         "animation track {} has no matching layer UUID",
                         source.id
                     ))
                 })?),
+                Some(uuid) => layers.get(&uuid).copied(),
                 None => None,
             };
+            #[cfg(feature = "xdts")]
+            let mut exposure_ranges = Vec::new();
+            #[cfg(feature = "xdts")]
+            let mut dialogue_names = Vec::new();
             let curves = if let Some(identifier) = source.external_identifier.as_deref() {
                 let object = self
                     .resolve_external_object(database, identifier)?
@@ -1639,6 +1683,14 @@ impl<R: Read + Seek> ClipFile<R> {
                 let compressed =
                     self.read_length_prefixed_zlib(stream, limits.max_animation_bytes())?;
                 let mixer = decompress_mixer(&compressed, limits.max_animation_bytes())?;
+                #[cfg(feature = "xdts")]
+                if for_xdts && source.kind == 2000 {
+                    exposure_ranges = crate::xdts::exposure_ranges(&mixer, limits)?;
+                    if timeline.start_frame < 0.0 {
+                        let (strings, _) = parse_string_table_with_data_start(&mixer, limits)?;
+                        dialogue_names = crate::xdts::mixer_cel_names(&strings);
+                    }
+                }
                 let curves = parse_animation_curves(&mixer, limits)?;
                 for curve in &curves {
                     total_curve_keys = total_curve_keys
@@ -1654,8 +1706,10 @@ impl<R: Read + Seek> ClipFile<R> {
             } else {
                 Vec::new()
             };
-            let secondary_curves = if let Some(identifier) =
-                source.secondary_external_identifier.as_deref()
+            let secondary_curves = if let Some(identifier) = source
+                .secondary_external_identifier
+                .as_deref()
+                .filter(|_| !for_xdts)
             {
                 let object = self
                     .resolve_external_object(database, identifier)?
@@ -1718,7 +1772,7 @@ impl<R: Read + Seek> ClipFile<R> {
                 Vec::new()
             };
             let kind = AnimationTrackKind::new(source.kind);
-            let camera_2d_values = if kind.is_camera_2d() {
+            let camera_2d_values = if kind.is_camera_2d() && !for_xdts {
                 let camera_layer_id = layer_id.ok_or_else(|| {
                     animation_error(format!("2D-camera track {} has no layer UUID", source.id))
                 })?;
@@ -1732,7 +1786,7 @@ impl<R: Read + Seek> ClipFile<R> {
             } else {
                 None
             };
-            if kind.is_image_cel() {
+            if kind.is_image_cel() && !for_xdts {
                 let layer_id = layer_id.ok_or_else(|| {
                     animation_error(format!("cel track {} has no layer UUID", source.id))
                 })?;
@@ -1775,6 +1829,12 @@ impl<R: Read + Seek> ClipFile<R> {
                 curves,
                 secondary_curves,
                 camera_2d_values,
+                #[cfg(feature = "xdts")]
+                exposure_ranges,
+                #[cfg(feature = "xdts")]
+                value_map_bytes: source.value_map.as_ref().map_or(0, |bytes| bytes.len()),
+                #[cfg(feature = "xdts")]
+                dialogue_names,
             });
         }
         tracks.sort_by_key(CelTrack::layer_id);
@@ -4812,6 +4872,7 @@ fn animation_track_sources(
     database: &Database,
     timeline: &Timeline,
     limits: Limits,
+    for_xdts: bool,
 ) -> Result<Vec<AnimationTrackSource>> {
     if database.schema().table("Track").is_none() {
         if timeline.first_track_id.is_none() {
@@ -4900,6 +4961,9 @@ fn animation_track_sources(
         if let Some(first_track_id) = timeline.first_track_id {
             let selected = track_chain_ids(&sources, first_track_id)?;
             sources.retain(|source| selected.contains_key(&source.id));
+            if for_xdts {
+                sources.sort_by_key(|source| selected[&source.id]);
+            }
         } else {
             sources.clear();
         }
@@ -4910,7 +4974,7 @@ fn animation_track_sources(
 fn track_chain_ids(
     sources: &[AnimationTrackSource],
     first_track_id: i64,
-) -> Result<BTreeMap<i64, ()>> {
+) -> Result<BTreeMap<i64, usize>> {
     let by_id = sources
         .iter()
         .map(|source| (source.id, source.next_track_id))
@@ -4921,7 +4985,7 @@ fn track_chain_ids(
     let mut current = Some(first_track_id);
     let mut visited = BTreeMap::new();
     while let Some(id) = current {
-        if visited.insert(id, ()).is_some() {
+        if visited.insert(id, visited.len()).is_some() {
             return Err(animation_error(format!(
                 "timeline track chain is cyclic at track {id}"
             )));
@@ -7837,7 +7901,8 @@ mod tests {
             animation_track_sources(
                 &database,
                 &timeline,
-                Limits::default().with_max_animation_items(2)
+                Limits::default().with_max_animation_items(2),
+                false,
             ),
             Err(Error::LimitExceeded { .. })
         ));
