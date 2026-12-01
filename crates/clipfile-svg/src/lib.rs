@@ -242,10 +242,12 @@ pub enum SvgLossKind {
     BezierControlsToLine,
     /// A stroke with an unsupported semantic layout was skipped.
     UnsupportedStrokeSkipped,
+    /// CLIP fill-style settings were approximated with a solid SVG fill.
+    FrameFillToSolid,
 }
 
 impl SvgLossKind {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::SplineToPolyline,
         Self::VariableWidthAveraged,
         Self::VariableOpacityAveraged,
@@ -257,6 +259,7 @@ impl SvgLossKind {
         Self::MissingOpacityFactorFallback,
         Self::BezierControlsToLine,
         Self::UnsupportedStrokeSkipped,
+        Self::FrameFillToSolid,
     ];
 
     const fn index(self) -> usize {
@@ -272,6 +275,7 @@ impl SvgLossKind {
             Self::MissingOpacityFactorFallback => 8,
             Self::BezierControlsToLine => 9,
             Self::UnsupportedStrokeSkipped => 10,
+            Self::FrameFillToSolid => 11,
         }
     }
 
@@ -282,7 +286,8 @@ impl SvgLossKind {
             Self::SplineToPolyline
             | Self::VariableWidthAveraged
             | Self::VariableOpacityAveraged
-            | Self::BrushToRoundStroke => SvgLossSeverity::Approximation,
+            | Self::BrushToRoundStroke
+            | Self::FrameFillToSolid => SvgLossSeverity::Approximation,
             Self::SecondaryColorIgnored
             | Self::FrameFillIgnored
             | Self::UnsupportedStrokeSkipped => SvgLossSeverity::Omission,
@@ -308,6 +313,7 @@ impl fmt::Display for SvgLossKind {
             Self::MissingOpacityFactorFallback => "missing opacity factors replaced",
             Self::BezierControlsToLine => "Bezier segment without controls replaced by a line",
             Self::UnsupportedStrokeSkipped => "unsupported stroke skipped",
+            Self::FrameFillToSolid => "CLIP frame fill approximated by a solid fill",
         };
         formatter.write_str(description)
     }
@@ -852,12 +858,20 @@ impl<W: Write> SvgWriter<W> {
         let style = stroke
             .style()
             .expect("a semantically supported vector stroke has a style");
-        losses.add(SvgLossKind::BrushToRoundStroke);
         let color = style.main_color().rgb_8bit();
-        if style.sub_color().rgb_8bit() != color {
+        let fill = if stroke.is_closed() && matches!(built.mark, BuiltMark::Path(_)) {
+            style
+                .frame_fill_color()
+                .map(|color| (color.rgb_8bit(), style.opacity()))
+        } else {
+            None
+        };
+        if fill.is_some() {
+            losses.add(SvgLossKind::FrameFillToSolid);
+        } else if style.sub_color().rgb_8bit() != color {
             losses.add(SvgLossKind::SecondaryColorIgnored);
         }
-        if style.fill_style_id().is_some() {
+        if fill.is_none() && style.fill_style_id().is_some() {
             losses.add(SvgLossKind::FrameFillIgnored);
         }
         let nominal_width = match style.brush_diameter() {
@@ -869,12 +883,16 @@ impl<W: Write> SvgWriter<W> {
         };
         let stroke_width = finite_svg_product(nominal_width, built.width.value, "stroke width")?;
         let stroke_opacity = (style.opacity() * built.opacity.value).clamp(0.0, 1.0);
+        if stroke_width > 0.0 || fill.is_none() {
+            losses.add(SvgLossKind::BrushToRoundStroke);
+        }
         self.apply_losses(&losses, stroke_index)?;
 
         let rendered_style = RenderStyle {
             color,
             width: stroke_width.max(0.0),
             opacity: stroke_opacity,
+            fill,
         };
         match write_mark(&mut self.writer, &built.mark, rendered_style)? {
             WrittenMark::Path => self.report.paths_written += 1,
@@ -1189,6 +1207,7 @@ struct RenderStyle {
     color: [u8; 3],
     width: f64,
     opacity: f64,
+    fill: Option<([u8; 3], f64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1216,6 +1235,14 @@ fn write_mark<W: Write>(
             path.push_attribute(("stroke", color.as_str()));
             path.push_attribute(("stroke-width", width.as_str()));
             path.push_attribute(("stroke-opacity", opacity.as_str()));
+            let fill_color;
+            let fill_opacity;
+            if let Some(([red, green, blue], opacity)) = style.fill {
+                fill_color = format!("#{red:02x}{green:02x}{blue:02x}");
+                fill_opacity = svg_number(opacity);
+                path.push_attribute(("fill", fill_color.as_str()));
+                path.push_attribute(("fill-opacity", fill_opacity.as_str()));
+            }
             writer.write_event(Event::Empty(path))?;
             Ok(WrittenMark::Path)
         }
@@ -1610,6 +1637,7 @@ mod tests {
                 color: [0x0c, 0x22, 0x38],
                 width: 10.0 * 0.5,
                 opacity: 0.8 * 0.25,
+                fill: None,
             },
         )
         .unwrap();
@@ -1636,6 +1664,34 @@ mod tests {
             "a dot has no spline segment to approximate"
         );
         assert!(report.is_consistent());
+    }
+
+    #[test]
+    fn writes_closed_quadratic_path_with_separate_fill_and_outline() {
+        let mut path = PathBuilder::default();
+        path.push(Some(point(1.0, 2.0, &[(3.0, 4.0)])), CurveMode::Quadratic);
+        path.push(Some(point(5.0, 6.0, &[(7.0, 8.0)])), CurveMode::Quadratic);
+        let mark = path.finish(true, CurveMode::Quadratic);
+        let mut writer = Writer::new(Vec::new());
+        assert_eq!(
+            write_mark(
+                &mut writer,
+                &mark,
+                RenderStyle {
+                    color: [0, 0, 0],
+                    width: 7.0,
+                    opacity: 0.5,
+                    fill: Some(([255, 255, 255], 0.75)),
+                },
+            )
+            .unwrap(),
+            WrittenMark::Path
+        );
+        let xml = String::from_utf8(writer.into_inner()).unwrap();
+        assert!(xml.contains("d=\"M1 2 Q3 4 5 6 Q7 8 1 2 Z\""));
+        assert!(xml.contains("stroke=\"#000000\" stroke-width=\"7\" stroke-opacity=\"0.5\""));
+        assert!(xml.contains("fill=\"#ffffff\" fill-opacity=\"0.75\""));
+        assert_well_formed(&xml);
     }
 
     #[test]

@@ -116,11 +116,32 @@ impl Database {
     /// length-prefixed array columns. A non-text layer or an older schema
     /// without text columns returns `None`.
     pub fn text_layer(&self, layer_id: i64, limits: Limits) -> Result<Option<TextLayerData>> {
+        match self.read_text_layer_type(layer_id)? {
+            Some(kind) => self.read_text_layer(layer_id, kind, limits).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn point_text_layer(
+        &self,
+        layer_id: i64,
+        limits: Limits,
+    ) -> Result<Option<TextLayerData>> {
+        // Types 0 and 1 are point text on ordinary and balloon layers.
+        // Type 2 can be box text or a generated page label.
+        match self.read_text_layer_type(layer_id)? {
+            Some(kind @ (0 | 1)) => self.read_text_layer(layer_id, kind, limits).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn read_text_layer_type(&self, layer_id: i64) -> Result<Option<i64>> {
         self.require_column("Layer", "MainId")?;
         if !self.schema().has_column("Layer", "TextLayerType") {
             return Ok(None);
         }
-        let text_layer_type = self
+        Ok(self
             .connection()
             .query_row(
                 "SELECT TextLayerType FROM Layer WHERE MainId = ?1 LIMIT 1",
@@ -128,11 +149,15 @@ impl Database {
                 |row| row.get::<_, Option<i64>>(0),
             )
             .optional()?
-            .flatten();
-        let Some(text_layer_type) = text_layer_type else {
-            return Ok(None);
-        };
+            .flatten())
+    }
 
+    fn read_text_layer(
+        &self,
+        layer_id: i64,
+        text_layer_type: i64,
+        limits: Limits,
+    ) -> Result<TextLayerData> {
         for column in ["LayerType", "TextLayerString", "TextLayerAttributes"] {
             self.require_column("Layer", column)?;
         }
@@ -225,7 +250,7 @@ impl Database {
             .zip(attributes)
             .map(|(text, attributes)| TextObjectData { text, attributes })
             .collect();
-        Ok(Some(TextLayerData {
+        Ok(TextLayerData {
             layer_id,
             layer_type: row.get(0)?,
             text_layer_type,
@@ -233,7 +258,7 @@ impl Database {
             version: row.get(7)?,
             additional_attributes: additional_attributes.map(Box::from),
             objects,
-        }))
+        })
     }
 }
 
@@ -246,7 +271,8 @@ impl EditableDatabase {
     /// [`Database::text_layer`]. Because the paired attribute format can store
     /// text-run offsets, every replacement character must have the same UTF-8
     /// byte width and UTF-16 code-unit width as the corresponding original
-    /// character. This method does not synthesize a new text object.
+    /// character. A recognized offscreen cache for the edited object is
+    /// disconnected so a renderer can regenerate its pixels.
     pub fn replace_text_object_text(
         &self,
         layer_id: i64,
@@ -502,11 +528,8 @@ fn replace_text_object_text(
         return Ok(original);
     }
 
-    let changed = if object_index == 0 {
-        connection.execute(
-            "UPDATE Layer SET TextLayerString = ?1 WHERE MainId = ?2",
-            params![replacement.as_bytes(), layer_id],
-        )?
+    let (column, encoded, attributes) = if object_index == 0 {
+        ("TextLayerString", None, first_attributes.as_slice())
     } else {
         let mut strings = extra_strings
             .into_iter()
@@ -521,17 +544,51 @@ fn replace_text_object_text(
                 limit: limits.max_text_bytes(),
             });
         }
-        connection.execute(
-            "UPDATE Layer SET TextLayerStringArray = ?1 WHERE MainId = ?2",
-            params![encoded, layer_id],
-        )?
+        (
+            "TextLayerStringArray",
+            Some(encoded),
+            extra_attributes[object_index - 1],
+        )
     };
-    if changed != 1 {
-        return Err(Error::InvalidWrite {
-            reason: format!("text layer {layer_id} is not unique"),
-        });
+
+    connection.execute_batch("SAVEPOINT clipfile_replace_text_object")?;
+    let changed = (|| {
+        let bytes = encoded.as_deref().unwrap_or(replacement.as_bytes());
+        let sql = format!("UPDATE Layer SET {column} = ?1 WHERE MainId = ?2");
+        if connection.execute(&sql, params![bytes, layer_id])? != 1 {
+            return Err(Error::InvalidWrite {
+                reason: format!("text layer {layer_id} is not unique"),
+            });
+        }
+        disconnect_text_object_cache(connection, schema, layer_id, attributes)?;
+        connection.execute_batch("RELEASE clipfile_replace_text_object")?;
+        Ok(())
+    })();
+    if changed.is_err() {
+        connection.execute_batch(
+            "ROLLBACK TO clipfile_replace_text_object; RELEASE clipfile_replace_text_object",
+        )?;
     }
+    changed?;
     Ok(original)
+}
+
+#[cfg(feature = "write")]
+fn disconnect_text_object_cache(
+    connection: &rusqlite::Connection,
+    schema: &DatabaseSchema,
+    layer_id: i64,
+    attributes: &[u8],
+) -> Result<()> {
+    let Some(filter) = crate::raster::text_cache_filter(schema) else {
+        return Ok(());
+    };
+    let Ok((identifier, _)) = text_attribute_identifier(attributes) else {
+        return Ok(());
+    };
+    let sql = format!("UPDATE Offscreen SET BlockData = NULL WHERE {filter}");
+    connection.execute(&sql, params![identifier, layer_id])?;
+    Ok(())
 }
 
 #[cfg(feature = "write")]
@@ -1099,9 +1156,28 @@ fn next_text_object_identifier(
         }
     }
 
-    if let Some(maximum) = identifiers.last().copied() {
-        if let Some(next) = maximum.checked_add(1) {
-            return Ok(next);
+    let has_offscreen_ids = schema.has_column("Offscreen", "MainId");
+    let offscreen_max = if has_offscreen_ids {
+        connection.query_row(
+            "SELECT coalesce(max(MainId), 0) FROM Offscreen
+             WHERE typeof(MainId) = 'integer' AND MainId BETWEEN 1 AND ?1",
+            params![u32::MAX],
+            |row| row.get::<_, u32>(0),
+        )?
+    } else {
+        0
+    };
+    let maximum = offscreen_max.max(identifiers.last().copied().unwrap_or_default());
+    if let Some(next) = maximum.checked_add(1) {
+        return Ok(next);
+    }
+    if has_offscreen_ids {
+        let mut offscreens = connection.prepare(
+            "SELECT MainId FROM Offscreen
+             WHERE typeof(MainId) = 'integer' AND MainId BETWEEN 1 AND ?1",
+        )?;
+        for identifier in offscreens.query_map(params![u32::MAX], |row| row.get::<_, u32>(0))? {
+            identifiers.insert(identifier?);
         }
     }
     let mut candidate = 1_u32;
@@ -1309,11 +1385,44 @@ mod tests {
         text_database_with_first_attributes(extra_string, extra_attributes, b"a1")
     }
 
+    #[cfg(feature = "image")]
+    #[test]
+    fn point_text_lookup_skips_box_text_before_reading_its_payload() {
+        let database = text_database(&[], &[]);
+        database
+            .connection()
+            .execute(
+                "UPDATE Layer SET TextLayerType = 2, TextLayerString = x'ff' WHERE MainId = 1",
+                [],
+            )
+            .unwrap();
+        assert!(database.text_layer(1, Limits::default()).is_err());
+        assert!(
+            database
+                .point_text_layer(1, Limits::default())
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn text_database_with_first_attributes(
         extra_string: &[u8],
         extra_attributes: &[u8],
         first_attributes: &[u8],
     ) -> Database {
+        Database::from_connection(text_connection(
+            extra_string,
+            extra_attributes,
+            first_attributes,
+        ))
+        .unwrap()
+    }
+
+    fn text_connection(
+        extra_string: &[u8],
+        extra_attributes: &[u8],
+        first_attributes: &[u8],
+    ) -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
@@ -1346,7 +1455,120 @@ mod tests {
         connection
             .execute("INSERT INTO Layer (MainId, LayerType) VALUES (2, 1)", [])
             .unwrap();
+        connection
+    }
+
+    #[cfg(feature = "write")]
+    fn text_database_with_offscreens() -> Database {
+        let first_attributes = attributes(10, 1);
+        let second_attributes = attributes(20, 2);
+        let connection = text_connection(
+            &array(&[b"second"]),
+            &array(&[&second_attributes]),
+            &first_attributes,
+        );
+        connection
+            .execute(
+                "UPDATE Layer SET TextLayerAddAttributesV01 = ?1 WHERE MainId = 1",
+                params![array(&[&first_attributes, &second_attributes])],
+            )
+            .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE Offscreen (MainId INTEGER, LayerId INTEGER, BlockData BLOB);
+                 INSERT INTO Offscreen VALUES (10, 1, x'01'), (20, 1, x'02'),
+                                              (20, 2, x'03'), (21, 1, x'04');",
+            )
+            .unwrap();
         Database::from_connection(connection).unwrap()
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn disconnects_only_the_replaced_objects_owned_cache() {
+        let database = text_database_with_offscreens();
+        let replace = |replacement| {
+            replace_text_object_text(
+                database.connection(),
+                database.schema(),
+                1,
+                1,
+                replacement,
+                Limits::default(),
+            )
+            .unwrap()
+        };
+        let read_blocks = || {
+            database
+                .connection()
+                .prepare("SELECT BlockData FROM Offscreen ORDER BY MainId, LayerId")
+                .unwrap()
+                .query_map([], |row| row.get::<_, Option<Vec<u8>>>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let before = database.text_layer(1, Limits::default()).unwrap().unwrap();
+        assert_eq!(replace("second"), "second");
+        assert_eq!(
+            read_blocks(),
+            [Some(vec![1]), Some(vec![2]), Some(vec![3]), Some(vec![4])]
+        );
+        assert_eq!(replace("update"), "second");
+        assert_eq!(
+            read_blocks(),
+            [Some(vec![1]), None, Some(vec![3]), Some(vec![4])]
+        );
+        let after = database.text_layer(1, Limits::default()).unwrap().unwrap();
+        assert_eq!(after.objects()[1].text(), "update");
+        assert_eq!(
+            after.objects()[1].attributes(),
+            before.objects()[1].attributes()
+        );
+        assert_eq!(
+            after.additional_attributes(),
+            before.additional_attributes()
+        );
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn rolls_back_text_if_cache_disconnection_fails() {
+        let database = text_database_with_offscreens();
+        database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER block_cache_update BEFORE UPDATE OF BlockData ON Offscreen
+                 BEGIN SELECT RAISE(ABORT, 'blocked cache update'); END;",
+            )
+            .unwrap();
+        let result = replace_text_object_text(
+            database.connection(),
+            database.schema(),
+            1,
+            0,
+            "other",
+            Limits::default(),
+        );
+        assert!(result.is_err());
+        let text = database.text_layer(1, Limits::default()).unwrap().unwrap();
+        assert_eq!(text.objects()[0].text(), "first");
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn added_text_object_skips_identifiers_owned_by_offscreens() {
+        let database = text_database_with_offscreens();
+        let added = add_text_object_from_template(
+            database.connection(),
+            database.schema(),
+            1,
+            0,
+            "other",
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(added.identifier(), 22);
     }
 
     #[cfg(feature = "write")]

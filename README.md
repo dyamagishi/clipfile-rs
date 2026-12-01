@@ -44,7 +44,9 @@ Implemented:
 - optional validated time-lapse manager/record/blob chains with bounded reads
   and streaming decompression, plus streaming internal WebP frame indexing; and
 - optional `Offscreen.Attribute`, zlib tile, and RGBA/grayscale/gray-alpha
-  raster decoding, with opt-in image-rs conversion; and
+  raster decoding, including packed monochrome tiles; and
+- optional canvas and layer PNG export with closed balloon paths, saved text
+  rasters, horizontal and vertical text fallback, and layer borders; and
 - opt-in validated container rewriting with editable SQLite metadata,
   byte-preserving external bodies, repaired absolute offsets, CSP-compatible
   block checksums, plain-raster-layer template cloning, text-object lifecycle,
@@ -54,7 +56,7 @@ Implemented:
 
 Not implemented yet:
 
-- full-fidelity vector-brush rendering, semantic text-attribute decoding, 3D
+- full-fidelity vector-brush rendering, complete text-attribute decoding, 3D
   data, or time-lapse playback/timestamp semantics; and
 - template-free arbitrary vector/text/animation object creation and full-fidelity
   style, brush, raster-cache, and animation-metadata encoders.
@@ -72,6 +74,8 @@ log](docs/open-questions.md).
 creation and the self-contained generation tests.
 [The experimental compositing guide](docs/compositing.md) covers the unreleased
 `render` feature, strict cached-canvas API, and bounded CSP validation scope.
+The `export_canvas` example uses `ClipFile::render_canvas` to write PNGs,
+including supported balloon and text objects when a leaf cache is unavailable.
 
 ## Installation
 

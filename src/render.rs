@@ -6,8 +6,12 @@ mod gradient;
 mod line;
 mod material_line;
 mod material_mono;
+mod objects;
+mod text;
+mod text_glyphs;
 mod texture;
 mod tone;
+mod vector;
 mod water;
 mod water_standard;
 
@@ -422,8 +426,8 @@ fn validate_material_original<R: Read + Seek>(
 }
 
 impl<R: Read + Seek> ClipFile<R> {
-    /// Reconstructs a static canvas from saved leaf caches and measured fill
-    /// primitives, with no fallback to
+    /// Reconstructs a static canvas from saved leaf caches, supported vector
+    /// and text objects, and measured fill primitives, with no fallback to
     /// preview/root-cache pixels or normal blending for unsupported modes.
     ///
     /// This API is experimental. The finite CSP 5.1.5 EX matrix documented in
@@ -437,20 +441,41 @@ impl<R: Read + Seek> ClipFile<R> {
         options: RenderOptions,
     ) -> Result<CanvasRender> {
         let database = self.open_database()?;
-        let document = Document::load(&database, self.limits())?;
+        self.render_canvas_from_database(&database, canvas_id, options)
+    }
+
+    fn render_canvas_from_database(
+        &mut self,
+        database: &Database,
+        canvas_id: i64,
+        options: RenderOptions,
+    ) -> Result<CanvasRender> {
+        let document = Document::load(database, self.limits())?;
         let canvas = document
             .canvas(canvas_id)
             .ok_or_else(|| Error::UnsupportedRender {
                 layer_id: None,
                 reason: format!("canvas {canvas_id} does not exist"),
             })?;
-        if canvas.width().fract() != 0.0 || canvas.height().fract() != 0.0 {
-            return unsupported(None, "fractional canvas dimensions");
+        let scale = match canvas.unit() {
+            0 if canvas.width().fract() == 0.0 && canvas.height().fract() == 0.0 => 1.0,
+            0 => return unsupported(None, "fractional canvas dimensions"),
+            1 => canvas.resolution() / 2.54,
+            2 => canvas.resolution() / 25.4,
+            _ => return unsupported(None, "canvas unit is not supported"),
+        };
+        let scaled = [canvas.width(), canvas.height()].map(|value| (value * scale).round());
+        if !scaled
+            .iter()
+            .all(|value| (1.0..=f64::from(self.limits().max_canvas_dimension())).contains(value))
+        {
+            return unsupported(None, "canvas dimensions are outside render limits");
         }
-        validate_proof_preview(&database, canvas_id, self.limits())?;
-        validate_raw_rgb_adjustment(&database, canvas_id, self.limits())?;
+        let [width, height] = scaled.map(|value| value as u32);
+        validate_proof_preview(database, canvas_id, self.limits())?;
+        validate_raw_rgb_adjustment(database, canvas_id, self.limits())?;
         require_neutral(
-            &database,
+            database,
             "Canvas",
             canvas_id,
             &["CanvasDefaultColorTypeIndex"],
@@ -474,8 +499,8 @@ impl<R: Read + Seek> ClipFile<R> {
             [canvas_id],
             |row| row.get(0),
         )?;
-        if channel_order != 33 || canvas.unit() != 0 {
-            return unsupported(None, "canvas channel order/unit is not calibrated");
+        if channel_order != 33 {
+            return unsupported(None, "canvas channel order is not calibrated");
         }
         if options.max_group_depth > 128 {
             return unsupported(
@@ -499,7 +524,7 @@ impl<R: Read + Seek> ClipFile<R> {
             .iter()
             .filter(|layer| layer.canvas_id() == canvas_id)
         {
-            validate_layer(&database, layer, self.limits())?;
+            validate_layer(database, layer, self.limits())?;
         }
         let root =
             document
@@ -508,12 +533,10 @@ impl<R: Read + Seek> ClipFile<R> {
                     layer_id: None,
                     reason: "missing root layer".to_owned(),
                 })?;
-        validate_layer(&database, root, self.limits())?;
+        validate_layer(database, root, self.limits())?;
         if root.blend_mode().raw() != 0 || root.opacity() != 256 || root.visibility_flags() != 1 {
             return unsupported(Some(root.id()), "root state is not calibrated");
         }
-        let width = canvas.width() as u32;
-        let height = canvas.height() as u32;
         let mut working = WorkingSet {
             current: 0,
             peak: 0,
@@ -522,7 +545,7 @@ impl<R: Read + Seek> ClipFile<R> {
         let mut pixels = working.canvas(width, height)?;
         let mut count = 0;
         self.render_children(
-            &database,
+            database,
             &document,
             tree,
             tree.root_layer_id(),
@@ -1340,47 +1363,94 @@ impl<R: Read + Seek> ClipFile<R> {
                 }
             }
         } else {
-            if layer.kind().raw() == 0 || is_image_material(database, layer)? {
-                if !database
-                    .schema()
-                    .has_column("Layer", "DrawToRenderOffscreenType")
+            let source = database.layer_raster_source(*id)?;
+            let material = is_image_material(database, layer)?;
+            let objects = if layer.kind().raw() == 0 && !material {
+                let cached = source
+                    .as_ref()
+                    .and_then(|source| source.external_identifier());
+                if let Some(cached) = cached
+                    && database.external_chunk(cached)?.is_some()
                 {
-                    return unsupported(Some(*id), "unknown non-raster cache renderer kind");
+                    None
+                } else {
+                    objects::LayerObjects::read(database, *id, self.limits())?
                 }
-                let kind: i64 = database.connection().query_row(
-                    "SELECT DrawToRenderOffscreenType FROM Layer WHERE MainId = ?1",
-                    [id],
-                    |row| row.get(0),
-                )?;
-                if !matches!(kind, 10 | 20 | 40) {
-                    return unsupported(
-                        Some(*id),
-                        "non-raster cache renderer kind is not calibrated",
-                    );
+            } else {
+                None
+            };
+            if objects.is_none() {
+                if layer.kind().raw() == 0 || material {
+                    if !database
+                        .schema()
+                        .has_column("Layer", "DrawToRenderOffscreenType")
+                    {
+                        return unsupported(Some(*id), "unknown non-raster cache renderer kind");
+                    }
+                    let kind: Option<i64> = database.connection().query_row(
+                        "SELECT DrawToRenderOffscreenType FROM Layer WHERE MainId = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )?;
+                    if !matches!(kind, Some(10 | 11 | 20 | 40)) {
+                        return unsupported(
+                            Some(*id),
+                            "non-raster cache renderer kind is not calibrated",
+                        );
+                    }
+                } else if !matches!(layer.kind().raw(), 1 | 3) {
+                    return unsupported(Some(*id), "leaf cache kind has not been calibrated");
                 }
-            } else if !matches!(layer.kind().raw(), 1 | 3) {
-                return unsupported(Some(*id), "leaf cache kind has not been calibrated");
             }
             if !calibrated_mode(mode) {
                 return unsupported(Some(*id), "blend mode has not been calibrated");
             }
             validate_material_original(self, database, layer)?;
-            let source =
-                database
-                    .layer_raster_source(*id)?
-                    .ok_or_else(|| Error::UnsupportedRender {
-                        layer_id: Some(*id),
-                        reason: "required render cache is absent".to_owned(),
-                    })?;
-            let mut size = u64::from(source.attributes().bitmap_width())
-                .checked_mul(u64::from(source.attributes().bitmap_height()))
-                .and_then(|value| value.checked_mul(4))
-                .ok_or(Error::OffsetOverflow)?;
-            working.charge(size)?;
-            let mut image = self.decode_raster(database, &source)?;
-            if !image.data_state().is_present() {
-                return unsupported(Some(*id), "required cache has no external pixels");
-            }
+            let (mut image, mut size, object_origin) = if let Some(objects) = objects {
+                let (x, y) = database.connection().query_row(
+                    "SELECT LayerOffsetX, LayerOffsetY FROM Layer WHERE MainId = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let dpi = document
+                    .canvas(layer.canvas_id())
+                    .expect("validated canvas")
+                    .resolution();
+                let halo = database
+                    .layer_effects(*id, self.limits())?
+                    .and_then(|effects| effects.calibrated_edge())
+                    .map_or(0, |edge| (edge.width() + 1.5).ceil() as u32);
+                let origin = (-i64::from(halo), -i64::from(halo));
+                let padded = (
+                    dimensions
+                        .0
+                        .checked_add(2 * halo)
+                        .ok_or(Error::OffsetOverflow)?,
+                    dimensions
+                        .1
+                        .checked_add(2 * halo)
+                        .ok_or(Error::OffsetOverflow)?,
+                );
+                let image =
+                    objects.rasterize(self, database, padded, origin, (x, y), dpi, working)?;
+                let size = image.pixels().len() as u64;
+                (image, size, Some(origin))
+            } else {
+                let source = source.ok_or_else(|| Error::UnsupportedRender {
+                    layer_id: Some(*id),
+                    reason: "required render cache is absent".to_owned(),
+                })?;
+                let size = u64::from(source.attributes().bitmap_width())
+                    .checked_mul(u64::from(source.attributes().bitmap_height()))
+                    .and_then(|value| value.checked_mul(4))
+                    .ok_or(Error::OffsetOverflow)?;
+                working.charge(size)?;
+                let image = self.decode_raster(database, &source)?;
+                if !image.data_state().is_present() {
+                    return unsupported(Some(*id), "required cache has no external pixels");
+                }
+                (image, size, None)
+            };
             if image.format() != PixelFormat::Rgba8 {
                 return unsupported(Some(*id), "leaf cache is not RGBA8");
             }
@@ -1572,18 +1642,24 @@ impl<R: Read + Seek> ClipFile<R> {
                     pixel.a = if pixel.a >= 128 { 255 } else { 0 };
                 }
             }
-            let offset = database.connection().query_row(
+            let (mut x, mut y) = if let Some(origin) = object_origin {
+                origin
+            } else {
+                let offset = database.connection().query_row(
                     "SELECT LayerOffsetX, LayerOffsetY, LayerRenderOffscrOffsetX, LayerRenderOffscrOffsetY FROM Layer WHERE MainId = ?1",
                     params![id], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,i64>(1)?, row.get::<_,i64>(2)?, row.get::<_,i64>(3)?)),
                 )?;
-            let mut x = offset
-                .0
-                .checked_add(offset.2)
-                .ok_or(Error::OffsetOverflow)?;
-            let mut y = offset
-                .1
-                .checked_add(offset.3)
-                .ok_or(Error::OffsetOverflow)?;
+                (
+                    offset
+                        .0
+                        .checked_add(offset.2)
+                        .ok_or(Error::OffsetOverflow)?,
+                    offset
+                        .1
+                        .checked_add(offset.3)
+                        .ok_or(Error::OffsetOverflow)?,
+                )
+            };
             if let Some((edge_effect, tone_effect)) = database
                 .layer_effects(*id, self.limits())?
                 .and_then(|effects| effects.calibrated_edge_tone())
@@ -2731,6 +2807,7 @@ fn validate_layer(database: &Database, layer: &Layer, limits: Limits) -> Result<
                 );
             }
             let edge = effects.calibrated_edge();
+            let legacy_edge = effects.legacy_simple_edge().is_some();
             let water = effects.calibrated_vivid_water();
             let standard_water = effects.calibrated_standard_water();
             let tone = effects.calibrated_tone();
@@ -3216,6 +3293,9 @@ fn validate_layer(database: &Database, layer: &Layer, limits: Limits) -> Result<
                 ("EffectOffscreenMoveType", 10),
             ] {
                 if !database.schema().has_column("Layer", column) {
+                    if legacy_edge && column == "LayerEffectHas1_0_19" {
+                        continue;
+                    }
                     return unsupported(id, "edge-effect metadata is absent");
                 }
                 let value: Value = database.connection().query_row(
@@ -3223,6 +3303,9 @@ fn validate_layer(database: &Database, layer: &Layer, limits: Limits) -> Result<
                     [layer.id()],
                     |row| row.get(0),
                 )?;
+                if legacy_edge && column == "LayerEffectEdgeNewRender" && value == Value::Null {
+                    continue;
+                }
                 // Native standard water, tone, texture and line-only saves leave this older
                 // edge flag NULL, while retaining their own active payloads.
                 if (standard_water.is_some()
@@ -3470,7 +3553,12 @@ fn validate_layer(database: &Database, layer: &Layer, limits: Limits) -> Result<
     if !default_material_reduction(database, layer)? {
         require_neutral(database, "Layer", layer.id(), &["UsePreviewColorType"], id)?;
     }
-    if !boundary_active && !known_inactive_effects {
+    if !boundary_active
+        && !known_inactive_effects
+        && database
+            .schema()
+            .has_column("Layer", "LayerEffectHas1_0_19")
+    {
         require_neutral(database, "Layer", layer.id(), &["LayerEffectHas1_0_19"], id)?;
     }
     Ok(())

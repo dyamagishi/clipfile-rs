@@ -20,8 +20,11 @@ exclude = ["/tester/**", "/.vscode/**"]
 
 [dependencies]
 flate2 = { version = "1.1.9", optional = true }
+fontdb = { version = "0.23.0", optional = true }
 image = { version = "=0.25.10", default-features = false, features = ["png"], optional = true }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "serialize"], optional = true }
+rustybuzz = { version = "0.20.1", optional = true }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"], optional = true }
 
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -30,7 +33,7 @@ serde_json = { version = "1", optional = true }
 default = []
 sqlite = ["dep:rusqlite"]
 raster = ["sqlite", "dep:flate2"]
-render = ["raster"]
+render = ["raster", "dep:fontdb", "dep:rustybuzz", "dep:tiny-skia"]
 image = ["raster", "dep:image"]
 animation = ["sqlite", "dep:flate2"]
 timelapse = ["sqlite", "dep:flate2"]

@@ -1054,6 +1054,7 @@ impl DecodedTile {
     }
 
     /// Native decoded bytes: planar alpha followed by the color buffer.
+    /// Monochrome tiles retain the original bit-packed planes.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -1369,6 +1370,11 @@ impl<'a> RasterEncoder<'a> {
         tile_limit: u64,
     ) -> Result<Self> {
         validate_dimensions(attributes, dimension_limit)?;
+        if attributes.packing().is_monochrome() {
+            return Err(Error::UnsupportedRaster {
+                reason: "replacement of bit-packed raster tiles is unsupported".to_owned(),
+            });
+        }
         let expected_format = pixel_format(attributes.packing())?;
         if format != expected_format {
             return Err(Error::InvalidWrite {
@@ -3199,10 +3205,23 @@ impl<R: Read + Seek> ClipFile<R> {
             return Ok(None);
         };
         let parameters = block.parameters();
-        let expected = u64::from(parameters.channel_count())
-            .checked_mul(u64::from(parameters.width()))
-            .and_then(|value| value.checked_mul(u64::from(parameters.height())))
-            .ok_or(Error::OffsetOverflow)?;
+        let expected = if parameters.channel_count() == 0 && parameters.reserved() != 0 {
+            // Packed blocks use the second field for the decompressed byte count.
+            let plane_bytes = packed_plane_bytes(parameters);
+            let stored_bytes = u64::from(parameters.reserved());
+            if stored_bytes != plane_bytes && stored_bytes != plane_bytes * 2 {
+                return invalid_raster(format!(
+                    "tile {} has an invalid packed size",
+                    block.index()
+                ));
+            }
+            stored_bytes
+        } else {
+            u64::from(parameters.channel_count())
+                .checked_mul(u64::from(parameters.width()))
+                .and_then(|value| value.checked_mul(u64::from(parameters.height())))
+                .ok_or(Error::OffsetOverflow)?
+        };
         let limit = self.limits.max_decompressed_block_size();
         if expected > limit {
             return Err(Error::LimitExceeded {
@@ -3232,7 +3251,79 @@ impl<R: Read + Seek> ClipFile<R> {
         database: &Database,
         source: &RasterSource,
     ) -> Result<RasterImage> {
-        let attributes = source.attributes();
+        self.decode_offscreen(database, source.attributes(), source.external_identifier())
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn decode_text_object_cache(
+        &mut self,
+        database: &Database,
+        layer_id: i64,
+        offscreen_id: i64,
+        dimensions: (u32, u32),
+        max_working_bytes: u64,
+    ) -> Result<Option<RasterImage>> {
+        let Some(filter) = text_cache_filter(database.schema()) else {
+            return Ok(None);
+        };
+        if !database.schema().has_column("Offscreen", "Attribute") {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT Attribute, BlockData FROM Offscreen WHERE {filter}
+             AND typeof(Attribute) IN ('blob', 'text') AND typeof(BlockData) IN ('blob', 'text')"
+        );
+        let Some((bytes, identifier)) = database
+            .connection()
+            .query_row(&sql, params![offscreen_id, layer_id], |row| {
+                Ok((
+                    value_bytes(row.get_ref(0)?, 0, "Attribute")?,
+                    value_bytes(row.get_ref(1)?, 1, "BlockData")?,
+                ))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if database.external_chunk(&identifier)?.is_none() {
+            return Ok(None);
+        }
+        let attributes = OffscreenAttributes::parse(&bytes)?;
+        let format = pixel_format(attributes.packing())?;
+        // Stored tile dimensions can include the closing edge of the bounds.
+        if ![dimensions.0, dimensions.0.saturating_add(1)].contains(&attributes.bitmap_width())
+            || ![dimensions.1, dimensions.1.saturating_add(1)].contains(&attributes.bitmap_height())
+            || attributes.default_fill() != 0
+            || !matches!(format, PixelFormat::Rgba8 | PixelFormat::GrayAlpha8)
+        {
+            return Ok(None);
+        }
+        let size = u64::from(attributes.bitmap_width())
+            .checked_mul(u64::from(attributes.bitmap_height()))
+            .and_then(|pixels| pixels.checked_mul(u64::from(format.bytes_per_pixel())))
+            .ok_or(Error::OffsetOverflow)?;
+        if size > max_working_bytes {
+            return Err(Error::LimitExceeded {
+                resource: "text cache working pixel bytes",
+                value: size,
+                limit: max_working_bytes,
+            });
+        }
+        let image = self.decode_offscreen(database, &attributes, Some(&identifier))?;
+        let pixel_size = image.format().bytes_per_pixel() as usize;
+        let has_ink = image
+            .pixels()
+            .chunks_exact(pixel_size)
+            .any(|pixel| pixel[pixel_size - 1] != 0);
+        Ok((image.data_state() == RasterDataState::Present && has_ink).then_some(image))
+    }
+
+    fn decode_offscreen(
+        &mut self,
+        database: &Database,
+        attributes: &OffscreenAttributes,
+        external_identifier: Option<&[u8]>,
+    ) -> Result<RasterImage> {
         validate_dimensions(attributes, self.limits.max_canvas_dimension())?;
         let format = pixel_format(attributes.packing())?;
         let allocation = u64::from(attributes.bitmap_width())
@@ -3259,7 +3350,7 @@ impl<R: Read + Seek> ClipFile<R> {
             state: RasterDataState::MissingReference,
             pixels: vec![fill; usize::try_from(allocation).map_err(|_| Error::OffsetOverflow)?],
         };
-        let Some(identifier) = source.external_identifier() else {
+        let Some(identifier) = external_identifier else {
             return Ok(image);
         };
         let Some(record) = database.external_chunk(identifier)? else {
@@ -3316,6 +3407,35 @@ impl<R: Read + Seek> ClipFile<R> {
         image.state = RasterDataState::Present;
         Ok(image)
     }
+}
+
+/// Restricts an object cache lookup or invalidation to its own offscreen.
+#[cfg(any(feature = "render", feature = "write"))]
+pub(crate) fn text_cache_filter(schema: &crate::DatabaseSchema) -> Option<String> {
+    if !["MainId", "LayerId", "BlockData"]
+        .iter()
+        .all(|column| schema.has_column("Offscreen", column))
+    {
+        return None;
+    }
+    let mut filter = String::from(
+        "MainId = ?1 AND LayerId = ?2 AND BlockData IS NOT NULL
+         AND (SELECT count(*) FROM Offscreen WHERE MainId = ?1 AND LayerId = ?2) = 1",
+    );
+    if schema.has_column("Offscreen", "CanvasId") && schema.has_column("Layer", "CanvasId") {
+        filter.push_str(" AND CanvasId = (SELECT CanvasId FROM Layer WHERE MainId = ?2)");
+    }
+    // A mipmap or thumbnail uses an independent raster. Leave those rows
+    // alone if identifiers happen to collide.
+    if schema.has_column("MipmapInfo", "Offscreen") {
+        filter.push_str(" AND NOT EXISTS (SELECT 1 FROM MipmapInfo WHERE Offscreen = ?1)");
+    }
+    if schema.has_column("LayerThumbnail", "ThumbnailOffscreen") {
+        filter.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM LayerThumbnail WHERE ThumbnailOffscreen = ?1)",
+        );
+    }
+    Some(filter)
 }
 
 fn value_bytes(value: ValueRef<'_>, index: usize, name: &str) -> rusqlite::Result<Box<[u8]>> {
@@ -3434,6 +3554,20 @@ fn parse_attributes(bytes: &[u8]) -> Result<OffscreenAttributes> {
 fn pixel_format(packing: PixelPacking) -> Result<PixelFormat> {
     let alpha = packing.alpha_channels();
     let buffer = packing.buffer_channels();
+    if packing.is_monochrome() {
+        // The observed monochrome layouts record one channel regardless of
+        // whether a separate grayscale plane follows the alpha plane.
+        if alpha == 1 && packing.alpha_bit_depth() == 1 && packing.total_channels() == 1 {
+            match (buffer, packing.buffer_bit_depth()) {
+                (0, 0) => return Ok(PixelFormat::Gray8),
+                (1, 1) => return Ok(PixelFormat::GrayAlpha8),
+                _ => {}
+            }
+        }
+        return Err(Error::UnsupportedRaster {
+            reason: format!("unsupported bit-packed raster layout: {:?}", packing.raw()),
+        });
+    }
     if alpha.checked_add(buffer) != Some(packing.total_channels()) {
         return Err(Error::InvalidRaster {
             reason: format!(
@@ -3444,14 +3578,13 @@ fn pixel_format(packing: PixelPacking) -> Result<PixelFormat> {
     }
     let depth_is_eight = (alpha == 0 || packing.alpha_bit_depth() == 8)
         && (buffer == 0 || packing.buffer_bits_per_channel() == Some(8));
-    if !depth_is_eight || packing.is_monochrome() {
+    if !depth_is_eight {
         return Err(Error::UnsupportedRaster {
             reason: format!(
-                "only non-bit-packed 8-bit channels are supported (alpha={alpha} at {}-bit, \
-                 buffer={buffer} at {:?}-bit/channel, monochrome={})",
+                "unsupported raster channel depths (alpha={alpha} at {}-bit, \
+                 buffer={buffer} at {:?}-bit/channel)",
                 packing.alpha_bit_depth(),
                 packing.buffer_bits_per_channel(),
-                packing.is_monochrome()
             ),
         });
     }
@@ -3497,7 +3630,16 @@ fn copy_tile(
         .alpha_channels()
         .checked_add(packing.buffer_channels())
         .ok_or(Error::OffsetOverflow)?;
-    if u32::from(parameters.channel_count()) != channels
+    let packed = packing.is_monochrome();
+    let packed_plane_bytes = packed_plane_bytes(parameters);
+    let channel_layout_matches = if packed {
+        parameters.channel_count() == 0
+            && packed_plane_bytes.checked_mul(u64::from(channels))
+                == Some(u64::from(parameters.reserved()))
+    } else {
+        u32::from(parameters.channel_count()) == channels
+    };
+    if !channel_layout_matches
         || parameters.width() != packing.block_width()
         || parameters.height() != packing.block_height()
     {
@@ -3524,13 +3666,29 @@ fn copy_tile(
         .ok_or(Error::OffsetOverflow)?;
     for y in 0..copy_height {
         for x in 0..copy_width {
-            let source_pixel = u64::from(y)
-                .checked_mul(u64::from(parameters.width()))
-                .and_then(|value| value.checked_add(u64::from(x)))
-                .ok_or(Error::OffsetOverflow)?;
             let target_pixel = u64::from(origin_y + y)
                 .checked_mul(u64::from(image.width))
                 .and_then(|value| value.checked_add(u64::from(origin_x + x)))
+                .ok_or(Error::OffsetOverflow)?;
+            if packed {
+                let offset =
+                    u64::from(y) * u64::from(parameters.width().div_ceil(8)) + u64::from(x / 8);
+                let bit = 0x80 >> (x % 8);
+                let alpha = u8::from(byte_at(&tile.bytes, offset)? & bit != 0) * u8::MAX;
+                let target = usize::try_from(target_pixel * u64::from(channels))
+                    .map_err(|_| Error::OffsetOverflow)?;
+                if channels == 1 {
+                    image.pixels[target] = alpha;
+                } else {
+                    let value = byte_at(&tile.bytes, packed_plane_bytes + offset)?;
+                    image.pixels[target] = u8::from(value & bit != 0) * u8::MAX;
+                    image.pixels[target + 1] = alpha;
+                }
+                continue;
+            }
+            let source_pixel = u64::from(y)
+                .checked_mul(u64::from(parameters.width()))
+                .and_then(|value| value.checked_add(u64::from(x)))
                 .ok_or(Error::OffsetOverflow)?;
             match image.format {
                 PixelFormat::Rgba8 => {
@@ -3568,6 +3726,10 @@ fn copy_tile(
         }
     }
     Ok(())
+}
+
+fn packed_plane_bytes(parameters: BlockParameters) -> u64 {
+    u64::from(parameters.width().div_ceil(8)) * u64::from(parameters.height())
 }
 
 fn byte_at(bytes: &[u8], offset: u64) -> Result<u8> {
@@ -4354,6 +4516,49 @@ mod tests {
 
         copy_tile(&mut image, &attributes, &tile).unwrap();
         assert_eq!(&image.pixels()[..2], &[10, 20]);
+    }
+
+    #[test]
+    fn decodes_packed_monochrome_color_and_alpha_in_msb_order() {
+        let mut attributes = OffscreenAttributes::parse(&attributes()).unwrap();
+        attributes.packing.raw = [17, 1, 1, 1, 8192, 1, 32, 1, 32, 65536, 256, 256, 8, 8, 1, 0];
+        let mut bytes = vec![0_u8; 16_384];
+        bytes[0] = 0b1010_0001;
+        bytes[1] = 0b1000_0000;
+        bytes[32] = 0b1000_0000;
+        bytes[8192] = 0b0110_0000;
+        bytes[8193] = 0b1000_0000;
+        let tile = DecodedTile {
+            index: 0,
+            parameters: BlockParameters::from_raw([0, 0, 0x40, 0, 0, 0, 1, 0, 0, 0, 1, 0]),
+            bytes,
+        };
+        let format = pixel_format(attributes.packing()).unwrap();
+        assert_eq!(format, PixelFormat::GrayAlpha8);
+        let mut image = RasterImage::from_pixels(9, 2, format, vec![0; 36]).unwrap();
+
+        copy_tile(&mut image, &attributes, &tile).unwrap();
+        assert_eq!(&image.pixels()[..6], &[0, 255, 255, 0, 255, 255]);
+        assert_eq!(&image.pixels()[14..20], &[0, 255, 255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn decodes_a_single_packed_mask_plane_into_grayscale() {
+        let mut attributes = OffscreenAttributes::parse(&attributes()).unwrap();
+        attributes.packing.raw = [1, 1, 0, 1, 0, 0, 0, 1, 32, 0, 256, 256, 8, 8, 1, 0];
+        let mut bytes = vec![0_u8; 8192];
+        bytes[0] = 0b0101_0000;
+        let tile = DecodedTile {
+            index: 0,
+            parameters: BlockParameters::from_raw([0, 0, 0x20, 0, 0, 0, 1, 0, 0, 0, 1, 0]),
+            bytes,
+        };
+        let format = pixel_format(attributes.packing()).unwrap();
+        assert_eq!(format, PixelFormat::Gray8);
+        let mut image = RasterImage::from_pixels(4, 1, format, vec![0; 4]).unwrap();
+
+        copy_tile(&mut image, &attributes, &tile).unwrap();
+        assert_eq!(image.pixels(), &[0, 255, 0, 255]);
     }
 
     #[cfg(feature = "image")]

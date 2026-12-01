@@ -37,8 +37,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let canvas = document
         .canvas(layer.canvas_id())
         .ok_or_else(|| format!("layer {layer_id} does not resolve to a canvas"))?;
-    let (canvas_id, width, height) = (canvas.id(), canvas.width(), canvas.height());
-    if canvas.unit() != 0 {
+    let canvas_id = canvas.id();
+    let (mut width, mut height) = (canvas.width(), canvas.height());
+    if canvas.unit() == 1 {
+        // Vector positions are in pixels, including on centimeter canvases.
+        let pixels_per_cm = canvas.resolution() / 2.54;
+        width = (width * pixels_per_cm).round();
+        height = (height * pixels_per_cm).round();
+    } else if canvas.unit() != 0 {
         eprintln!(
             "warning: canvas {canvas_id}: opaque canvas unit {} is represented as SVG user units",
             canvas.unit()

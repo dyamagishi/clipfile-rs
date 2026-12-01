@@ -81,6 +81,7 @@ impl VectorLayout {
                     | (88, 72, 88 | 104)
                     | (92, 76, 88)
                     | (96, 72, 88 | 104 | 120)
+                    | (100, 76, 88 | 104)
             )
     }
 
@@ -351,6 +352,7 @@ pub struct VectorStrokeStyle {
     brush_id: u32,
     brush_radius: Option<f64>,
     fill_style_id: Option<u32>,
+    frame_paint_flags: Option<u32>,
     modern_normal_extra: Option<u32>,
 }
 
@@ -419,6 +421,17 @@ impl VectorStrokeStyle {
         self.fill_style_id
     }
 
+    /// Fill color for the observed fill and fill-with-outline frame styles.
+    ///
+    /// The referenced fill-style row can contain additional paint settings.
+    #[must_use]
+    pub const fn frame_fill_color(self) -> Option<VectorColor> {
+        match (self.frame_paint_flags, self.fill_style_id) {
+            (Some(0x120 | 0x130), Some(1..)) => Some(self.sub_color),
+            _ => None,
+        }
+    }
+
     /// Unnamed extra word present in the observed 92-byte normal header.
     #[must_use]
     pub const fn modern_normal_extra(self) -> Option<u32> {
@@ -447,6 +460,7 @@ impl From<DecodedStrokeStyle> for VectorStrokeStyle {
             brush_id: value.brush_id,
             brush_radius: value.brush_radius,
             fill_style_id: value.fill_style_id,
+            frame_paint_flags: value.frame_paint_flags,
             modern_normal_extra: value.modern_normal_extra,
         }
     }
@@ -2246,6 +2260,36 @@ mod tests {
             if let Some(control) = controls.first() {
                 assert_eq!(*control, VectorPosition { x: 100.0, y: 200.0 });
             }
+        }
+    }
+
+    #[test]
+    fn reads_closed_balloon_geometry_and_paint_from_extended_frame_headers() {
+        for (point_size, flags, paint, brush, radius) in [
+            (88, 0x2118, 0x120_u32, 0_u32, 0.0_f64),
+            (104, 0x3128, 0x130, 7, 3.5),
+        ] {
+            let mut body = synthetic_vector_stroke(100, 76, point_size, 3, flags);
+            body[76..80].copy_from_slice(&paint.to_be_bytes());
+            body[80..84].copy_from_slice(&brush.to_be_bytes());
+            body[84..88].copy_from_slice(&11_u32.to_be_bytes());
+            body[88..96].copy_from_slice(&radius.to_be_bytes());
+            body[96..100].copy_from_slice(&0x0203_c008_u32.to_be_bytes());
+            let data = parse_vector_data(body, Limits::default()).unwrap();
+            let stroke = data.stroke(0).unwrap();
+            assert!(stroke.layout().is_observed());
+            assert!(stroke.is_closed());
+            assert_eq!(
+                stroke.point(0).unwrap().control_points().len(),
+                usize::from(point_size == 104)
+            );
+            let style = stroke.style().unwrap();
+            assert_eq!(style.kind(), VectorStrokeKind::Frame);
+            assert_eq!(style.base_brush_id(), 41);
+            assert_eq!(style.brush_id(), brush);
+            assert_eq!(style.brush_radius(), Some(radius));
+            assert_eq!(style.fill_style_id(), Some(11));
+            assert_eq!(style.frame_fill_color(), Some(style.sub_color()));
         }
     }
 

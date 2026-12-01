@@ -36,6 +36,13 @@ limit, and explicit paper omission. `PaperPolicy::Document` is the default.
 Plain paper fills with measured byte-replicated RGB settings are generated
 from the saved paper-color fields; unknown fill settings are rejected.
 
+When a vector or point-text layer has no saved layer raster, the renderer
+draws supported strokes, closed balloon fills, and text objects into the leaf
+buffer. Text objects use their own saved raster when available. Otherwise,
+supported horizontal and vertical layouts are shaped using installed fonts.
+Object pixels pass through the existing layer-mask, border, opacity, and
+blend stages. Reconstructed paths and font rendering are approximations.
+
 ## 過去のCSP実測範囲
 
 The independently reviewed finite matrix passed all 707 declared conditions

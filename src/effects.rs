@@ -473,6 +473,7 @@ impl LayerEffects {
             || (self.trailing.as_ref() != [1_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()
                 && self.calibrated_texture().is_none()
                 && self.calibrated_fill_tone().is_none()
+                && self.legacy_simple_edge().is_none()
                 && self.calibrated_material_monochrome().is_none())
         {
             return None;
@@ -1109,8 +1110,27 @@ impl LayerEffects {
     #[cfg(feature = "render")]
     pub(crate) fn calibrated_edge(&self) -> Option<LayerEdgeEffect> {
         self.calibrated_edge_parameters(false)
+            .or_else(|| self.legacy_simple_edge())
             .or_else(|| self.calibrated_edge_tone().map(|(edge, _)| edge))
             .or_else(|| self.calibrated_edge_texture().map(|(edge, _)| edge))
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn legacy_simple_edge(&self) -> Option<LayerEdgeEffect> {
+        const LEGACY_TRAILER: [u8; 12] = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 200];
+        let edge = self.edge()?;
+        if self.version != 2
+            || self.sections.len() != 8
+            || self.trailing.as_ref() != LEGACY_TRAILER
+            || self.sections[3].parameters.as_ref() != 1_u32.to_be_bytes()
+            || !(0.1..=32.0).contains(&edge.width())
+        {
+            return None;
+        }
+        [1, 2, 6, 7]
+            .into_iter()
+            .all(|index| self.sections[index].parameters.get(..4) == Some(&[0; 4]))
+            .then_some(edge)
     }
 
     #[cfg(feature = "render")]
