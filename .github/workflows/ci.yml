@@ -24,8 +24,8 @@ jobs:
       - run: cargo doc --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo package -p clipfile --locked
-      - run: cargo package -p clipfile-svg --locked
+      # Verify the SVG adapter against the packaged workspace dependency.
+      - run: cargo package --workspace --locked
 
   test:
     name: Test (${{ matrix.name }})
