@@ -36,6 +36,8 @@ mod vector;
 mod vector_semantics;
 #[cfg(feature = "write")]
 mod writer;
+#[cfg(feature = "xdts")]
+mod xdts;
 
 #[cfg(feature = "animation")]
 pub use animation::{

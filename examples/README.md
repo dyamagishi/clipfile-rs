@@ -16,6 +16,7 @@
 | [`inspect_vector.rs`](inspect_vector.rs) | `sqlite` | 1レイヤーのvector geometry・styleとraw fallbackを読む | なし |
 | [`export_vector_svg.rs`](../crates/clipfile-svg/examples/export_vector_svg.rs) | `clipfile-svg` package | 1レイヤーのvector strokeをloss report付きでSVGへ逐次変換 | 新規SVG |
 | [`export_raster.rs`](export_raster.rs) | `image` | 1レイヤーの全tileをRGBA/Gray画像へ組み立てPNGへ変換する | 新規PNG |
+| [`export_xdts.rs`](export_xdts.rs) | `xdts` | タイムラインを XDTS v5 に変換する | 新規 XDTS |
 | [`inspect_animation.rs`](inspect_animation.rs) | `animation` | timeline、track、FCurve、cel選択を読む | なし |
 | [`inspect_timelapse.rs`](inspect_timelapse.rs) | `timelapse` | manager/record/blob chainと内部frame indexをstream検証 | なし |
 | [`rewrite.rs`](rewrite.rs) | `write` | 編集なしのvalidated container rewriteを行う | 新規CLIP |
@@ -126,6 +127,17 @@ cargo run --features animation --example inspect_animation -- input.clip
 ```console
 cargo run --features timelapse --example inspect_timelapse -- input.clip
 ```
+
+## XDTS 出力
+
+`export_xdts` は選択したタイムラインのセル指定、タイミング記号、セリフ、2D カメラのラベルを UTF-8 の XDTS v5 に出力します。指定を省略すると、`ClipFile::read_animation` と同じタイムラインを選びます。別のタイムラインを出力するには `--timeline-id` に `TimeLine.MainId` を指定します。出力パスには新規ファイルを指定してください。
+
+```sh
+cargo run --features xdts --example export_xdts -- input.clip output.xdts
+cargo run --features xdts --example export_xdts -- input.clip output.xdts --timeline-id 7
+```
+
+Rust では `ClipFile::generate_xdts` で文字列を取得でき、`ClipFile::write_xdts` で `std::io::Write` に書き込めます。両方ともタイムライン指定に `Option<i64>` を受け取ります。
 
 ## Write
 

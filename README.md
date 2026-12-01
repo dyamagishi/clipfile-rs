@@ -187,6 +187,8 @@ threshold, and gradient map. Raw fixed-point words and the complete source
 payload remain available, and future kind values use an opaque bounded
 fallback.
 
+`xdts` 機能を有効にするとタイムラインを XDTS v5 に出力できます。使い方は [XDTS 出力](examples/README.md#xdts-出力) を参照してください。
+
 The `animation` feature reads validated timeline ranges and resolves tracks to
 their layer UUIDs. It validates the complete `FirstTrack` / `TrackNextIndex`
 chain, bounds zlib expansion, checks the BINC string table and arrays, and
