@@ -20,7 +20,13 @@ pub(super) fn prepare_gray(
     table: &[u8; 256],
 ) -> Vec<u8> {
     if effect.posterization_enabled_raw() == 0 {
-        return image.pixels().chunks_exact(4).map(matte_gray).collect();
+        return image
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(matte_gray)
+            .collect();
     }
     image
         .rgba8_pixels_mut()
@@ -39,7 +45,7 @@ fn luminance(red: u8, green: u8, blue: u8) -> u32 {
     (298_912 * u32::from(red) + 586_611 * u32::from(green) + 114_478 * u32::from(blue)) / 1_000_000
 }
 
-fn matte_gray(pixel: &[u8]) -> u8 {
+fn matte_gray(pixel: &[u8; 4]) -> u8 {
     let luminance = luminance(pixel[0], pixel[1], pixel[2]);
     // Quantize luminance before compositing against white. Reversing these
     // operations changes detection and black-fill decisions at partial alpha.

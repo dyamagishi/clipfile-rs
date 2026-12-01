@@ -204,7 +204,7 @@ impl WorkingSet {
                 limit: self.limit,
             })?;
         pixels.resize(size, 255);
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[3] = 0;
         }
         Ok(pixels)
@@ -347,13 +347,15 @@ fn validate_raw_rgb_adjustment(database: &Database, canvas_id: i64, limits: Limi
             // measured layout without evaluating or discarding its raw payload.
             let curves = settings.adjustment_curve_raw().filter(|b| b.len() == 4160);
             let known_curves = curves.is_some_and(|bytes| {
-                bytes.chunks_exact(130).all(|curve| {
+                bytes.as_chunks::<130>().0.iter().all(|curve| {
                     let count = usize::from(u16::from_be_bytes([curve[0], curve[1]]));
                     if !(2..=32).contains(&count) {
                         return false;
                     }
                     curve[2..2 + count * 4]
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|point| u16::from_be_bytes([point[0], point[1]]))
                         .try_fold(0, |last, x| (x >= last).then_some(x))
                         .is_some()
@@ -862,15 +864,14 @@ impl<R: Read + Seek> ClipFile<R> {
                         "image-material line context is not calibrated",
                     );
                 }
-                if let Some(clip) = visible_clip {
-                    if calibrated_material_color_mono_context(database, clip, self.limits())?
-                        && base.opacity() != 256
-                    {
-                        return unsupported(
-                            Some(clip.id()),
-                            "colored Mono clipping companion opacity is not calibrated",
-                        );
-                    }
+                if let Some(clip) = visible_clip
+                    && calibrated_material_color_mono_context(database, clip, self.limits())?
+                    && base.opacity() != 256
+                {
+                    return unsupported(
+                        Some(clip.id()),
+                        "colored Mono clipping companion opacity is not calibrated",
+                    );
                 }
                 if material_line_base {
                     if calibrated_material_color_mono_context(database, base, self.limits())? {
@@ -989,11 +990,16 @@ impl<R: Read + Seek> ClipFile<R> {
                         working, count, false, true,
                     )?;
                 }
-                for (destination, source) in target.chunks_exact_mut(4).zip(group.chunks_exact(4)) {
+                for (destination, source) in target
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(group.as_chunks::<4>().0)
+                {
                     // Ordinary base opacity scales the finished stack. A tone
                     // base already reflected its opacity into density before
                     // clipping and receives no second attenuation here.
-                    let mut source: [u8; 4] = source.try_into().unwrap();
+                    let mut source = *source;
                     let opacity = if base_tone.is_some() {
                         256
                     } else {
@@ -1066,7 +1072,7 @@ impl<R: Read + Seek> ClipFile<R> {
         }
         if layer.kind().raw() == 1584 {
             let source = paper_color(database, layer)?;
-            for destination in target.chunks_exact_mut(4) {
+            for destination in target.as_chunks_mut::<4>().0 {
                 normal_over(destination, source);
             }
             *count += 1;
@@ -1106,10 +1112,12 @@ impl<R: Read + Seek> ClipFile<R> {
                 RasterImage::from_pixels(dimensions.0, dimensions.1, PixelFormat::Rgba8, pixels)?;
             tone::apply_specified_fill(&mut image, effect);
             for (destination, source) in target
-                .chunks_exact_mut(4)
-                .zip(image.pixels().chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(image.pixels().as_chunks::<4>().0)
             {
-                normal_over(destination, source.try_into().unwrap());
+                normal_over(destination, *source);
             }
             working.release(bytes);
             if let Some(mask) = mask {
@@ -1133,7 +1141,7 @@ impl<R: Read + Seek> ClipFile<R> {
                 })?;
             let tables = correction_tables(correction.correction())?;
             let gradient = correction_gradient_table(correction.correction())?;
-            for (index, destination) in target.chunks_exact_mut(4).enumerate() {
+            for (index, destination) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 if destination[3] == 0 {
                     continue;
                 }
@@ -1211,8 +1219,10 @@ impl<R: Read + Seek> ClipFile<R> {
                         count,
                     )?;
                     for (index, (before, after)) in target
-                        .chunks_exact_mut(4)
-                        .zip(group.chunks_exact(4))
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(group.as_chunks::<4>().0)
                         .enumerate()
                     {
                         if let Some(mask) = &mask {
@@ -1252,7 +1262,7 @@ impl<R: Read + Seek> ClipFile<R> {
                         count,
                     )?;
                     if let Some(effect) = database.layer_color_effect(*id)? {
-                        for pixel in group.chunks_exact_mut(4) {
+                        for pixel in group.as_chunks_mut::<4>().0 {
                             let color = effect.map_rgb(pixel[..3].try_into().unwrap());
                             pixel[..3].copy_from_slice(&color);
                         }
@@ -1308,7 +1318,7 @@ impl<R: Read + Seek> ClipFile<R> {
                     {
                         // The group's clear RGB must not enter blurred
                         // boundaries through the kernel's source-word bias.
-                        for pixel in group.chunks_exact_mut(4) {
+                        for pixel in group.as_chunks_mut::<4>().0 {
                             if pixel[3] == 0 {
                                 pixel[..3].fill(0);
                             }
@@ -1325,7 +1335,8 @@ impl<R: Read + Seek> ClipFile<R> {
                         let (result, shift) = water_standard::apply(&image, plan, (0, 0))?;
                         group = image.into_pixels();
                         group.fill(0);
-                        for (index, pixel) in result.pixels().chunks_exact(4).enumerate() {
+                        for (index, pixel) in result.pixels().as_chunks::<4>().0.iter().enumerate()
+                        {
                             let x = shift.0 + (index % result.width() as usize) as i64;
                             let y = shift.1 + (index / result.width() as usize) as i64;
                             if x >= 0
@@ -1341,11 +1352,13 @@ impl<R: Read + Seek> ClipFile<R> {
                         working.release(scratch);
                     }
                     for (index, (destination, pixel)) in target
-                        .chunks_exact_mut(4)
-                        .zip(group.chunks_exact(4))
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(group.as_chunks::<4>().0)
                         .enumerate()
                     {
-                        let mut source: [u8; 4] = pixel.try_into().unwrap();
+                        let mut source = *pixel;
                         source[3] = scaled_alpha(source[3], opacity);
                         if let Some(mask) = &mask {
                             let m = mask.value(
@@ -1465,17 +1478,16 @@ impl<R: Read + Seek> ClipFile<R> {
                         effects.calibrated_line().is_some()
                             && effects.calibrated_material_monochrome().is_none()
                     })
+                && let Some(mask) = &mask
             {
-                if let Some(mask) = &mask {
-                    // Identity material geometry has checked zero cache offsets.
-                    let width = image.width() as usize;
-                    for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
-                        let x = (index % width) as i64;
-                        let y = (index / width) as i64;
-                        pixel.a = (u32::from(pixel.a) * u32::from(mask.value(x, y)) / 255) as u8;
-                    }
-                    mask_applied_before_effect = true;
+                // Identity material geometry has checked zero cache offsets.
+                let width = image.width() as usize;
+                for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
+                    let x = (index % width) as i64;
+                    let y = (index / width) as i64;
+                    pixel.a = (u32::from(pixel.a) * u32::from(mask.value(x, y)) / 255) as u8;
                 }
+                mask_applied_before_effect = true;
             }
             // Frozen competing order: byte alpha-mask before vivid watercolor.
             if masked_image_effect_range(database, *id)?
@@ -1487,28 +1499,27 @@ impl<R: Read + Seek> ClipFile<R> {
                             && effects.calibrated_edge().is_none()
                             && effects.calibrated_tone().is_none()
                     })
+                && let Some(mask) = &mask
             {
-                if let Some(mask) = &mask {
-                    let mask_offset = database.connection().query_row(
+                let mask_offset = database.connection().query_row(
                         "SELECT LayerOffsetX, LayerOffsetY, LayerRenderOffscrOffsetX, LayerRenderOffscrOffsetY FROM Layer WHERE MainId = ?1",
                         [*id], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,i64>(1)?, row.get::<_,i64>(2)?, row.get::<_,i64>(3)?)),
                     )?;
-                    let mask_x = mask_offset
-                        .0
-                        .checked_add(mask_offset.2)
-                        .ok_or(Error::OffsetOverflow)?;
-                    let mask_y = mask_offset
-                        .1
-                        .checked_add(mask_offset.3)
-                        .ok_or(Error::OffsetOverflow)?;
-                    let width = image.width() as usize;
-                    for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
-                        let px = mask_x.saturating_add((index % width) as i64);
-                        let py = mask_y.saturating_add((index / width) as i64);
-                        pixel.a = (u32::from(pixel.a) * u32::from(mask.value(px, py)) / 255) as u8;
-                    }
-                    mask_applied_before_effect = true;
+                let mask_x = mask_offset
+                    .0
+                    .checked_add(mask_offset.2)
+                    .ok_or(Error::OffsetOverflow)?;
+                let mask_y = mask_offset
+                    .1
+                    .checked_add(mask_offset.3)
+                    .ok_or(Error::OffsetOverflow)?;
+                let width = image.width() as usize;
+                for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
+                    let px = mask_x.saturating_add((index % width) as i64);
+                    let py = mask_y.saturating_add((index / width) as i64);
+                    pixel.a = (u32::from(pixel.a) * u32::from(mask.value(px, py)) / 255) as u8;
                 }
+                mask_applied_before_effect = true;
             }
             if let Some(effect) = database
                 .layer_effects(*id, self.limits())?
@@ -1576,13 +1587,8 @@ impl<R: Read + Seek> ClipFile<R> {
                     material_mono::apply(image, extent, effect, &table)?
                 };
                 working.release(bytes);
-                if !mask_applied_before_effect {
-                    if let Some(mask) = &mask {
-                        mask.apply_sparse_line_default(
-                            &mut image,
-                            layer.is_clipped() || clipping_base,
-                        );
-                    }
+                if !mask_applied_before_effect && let Some(mask) = &mask {
+                    mask.apply_sparse_line_default(&mut image, layer.is_clipped() || clipping_base);
                 }
             } else if let Some((effect, table)) = database
                 .layer_effects(*id, self.limits())?
@@ -1598,13 +1604,11 @@ impl<R: Read + Seek> ClipFile<R> {
                 line::apply(&mut image, &gray, effect);
                 drop(gray);
                 working.release(bytes);
-                if is_image_material(database, layer)? && !mask_applied_before_effect {
-                    if let Some(mask) = &mask {
-                        mask.apply_sparse_line_default(
-                            &mut image,
-                            layer.is_clipped() || clipping_base,
-                        );
-                    }
+                if is_image_material(database, layer)?
+                    && !mask_applied_before_effect
+                    && let Some(mask) = &mask
+                {
+                    mask.apply_sparse_line_default(&mut image, layer.is_clipped() || clipping_base);
                 }
                 if is_image_material(database, layer)? {
                     let Some(bounds) = material_line::bounds(database, *id, layer.canvas_id())?
@@ -1856,10 +1860,12 @@ impl<R: Read + Seek> ClipFile<R> {
                 }
                 let mut pixels = toned.into_pixels();
                 for (destination, source) in pixels
-                    .chunks_exact_mut(4)
-                    .zip(image.pixels().chunks_exact(4))
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(image.pixels().as_chunks::<4>().0)
                 {
-                    blend_over(2, destination, source.try_into().unwrap());
+                    blend_over(2, destination, *source);
                 }
                 image = RasterImage::from_pixels(
                     image.width(),
@@ -1878,16 +1884,15 @@ impl<R: Read + Seek> ClipFile<R> {
                             && effects.calibrated_edge().is_none()
                             && effects.calibrated_tone().is_none()
                     })
+                && let Some(mask) = &mask
             {
-                if let Some(mask) = &mask {
-                    let width = image.width() as usize;
-                    for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
-                        let px = x.saturating_add((index % width) as i64);
-                        let py = y.saturating_add((index / width) as i64);
-                        pixel.a = (u32::from(pixel.a) * u32::from(mask.value(px, py)) / 255) as u8;
-                    }
-                    mask_applied_before_effect = true;
+                let width = image.width() as usize;
+                for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
+                    let px = x.saturating_add((index % width) as i64);
+                    let py = y.saturating_add((index / width) as i64);
+                    pixel.a = (u32::from(pixel.a) * u32::from(mask.value(px, py)) / 255) as u8;
                 }
+                mask_applied_before_effect = true;
             }
             if let Some(effect) = database
                 .layer_effects(*id, self.limits())?
@@ -1922,16 +1927,15 @@ impl<R: Read + Seek> ClipFile<R> {
                     .is_some_and(|effects| {
                         effects.calibrated_edge().is_some() && effects.calibrated_tone().is_none()
                     })
+                && let Some(mask) = &mask
             {
-                if let Some(mask) = &mask {
-                    let width = image.width() as usize;
-                    for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
-                        let px = x.saturating_add((index % width) as i64);
-                        let py = y.saturating_add((index / width) as i64);
-                        pixel.a = (u32::from(pixel.a) * u32::from(mask.value(px, py)) / 255) as u8;
-                    }
-                    mask_applied_before_effect = true;
+                let width = image.width() as usize;
+                for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
+                    let px = x.saturating_add((index % width) as i64);
+                    let py = y.saturating_add((index / width) as i64);
+                    pixel.a = (u32::from(pixel.a) * u32::from(mask.value(px, py)) / 255) as u8;
                 }
+                mask_applied_before_effect = true;
             }
             if let Some((effect, reflection, posterization)) = database
                 .layer_effects(*id, self.limits())?
@@ -1948,20 +1952,19 @@ impl<R: Read + Seek> ClipFile<R> {
                     Some((effect, reflection, posterization))
                 })
             {
-                if masked_image_effect_range(database, *id)? {
-                    if let Some(mask) = &mask {
-                        let width = image.width() as usize;
-                        for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
-                            let px = x.saturating_add((index % width) as i64);
-                            let py = y.saturating_add((index / width) as i64);
-                            // Native "masked image" first quantizes the mask
-                            // product to a byte, then reflects layer opacity
-                            // into tone density. Keep these stages separate.
-                            pixel.a =
-                                (u32::from(pixel.a) * u32::from(mask.value(px, py)) / 255) as u8;
-                        }
-                        mask_applied_before_effect = true;
+                if masked_image_effect_range(database, *id)?
+                    && let Some(mask) = &mask
+                {
+                    let width = image.width() as usize;
+                    for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
+                        let px = x.saturating_add((index % width) as i64);
+                        let py = y.saturating_add((index / width) as i64);
+                        // Native "masked image" first quantizes the mask
+                        // product to a byte, then reflects layer opacity
+                        // into tone density. Keep these stages separate.
+                        pixel.a = (u32::from(pixel.a) * u32::from(mask.value(px, py)) / 255) as u8;
                     }
+                    mask_applied_before_effect = true;
                 }
                 if let Some(table) = &posterization {
                     tone::posterize(&mut image, effect.color_source_raw(), table);
@@ -4098,7 +4101,9 @@ fn plain_paper_fill(data: &[u8]) -> bool {
         return false;
     }
     let tag: Vec<u16> = data[12..46]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
         .collect();
     String::from_utf16(&tag).is_ok_and(|tag| tag == "MonochromeSetting")
@@ -4583,7 +4588,7 @@ mod tests {
         let mut destination = source;
         destination[16..20].copy_from_slice(b"CMYK");
         let mut curves = vec![0_u8; 4160];
-        for curve in curves.chunks_exact_mut(130) {
+        for curve in curves.as_chunks_mut::<130>().0 {
             // Anonymous two-point inverse curves, encoded as big-endian u16s.
             curve[..10].copy_from_slice(&[0, 2, 0, 0, 255, 255, 255, 255, 0, 0]);
         }

@@ -68,7 +68,7 @@ fn prepare_internal(
             .ok_or(Error::OffsetOverflow)?,
     );
     let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
-    for (i, pixel) in image.pixels().chunks_exact(4).enumerate() {
+    for (i, pixel) in image.pixels().as_chunks::<4>().0.iter().enumerate() {
         if pixel[3] != 0 {
             left = left.min(i % width);
             top = top.min(i / width);
@@ -349,7 +349,7 @@ fn apply_internal(
             }
         }
     }
-    for pixel in output.chunks_exact_mut(4) {
+    for pixel in output.as_chunks_mut::<4>().0 {
         if pixel[3] == 0 {
             pixel[..3].fill(0);
         }

@@ -278,7 +278,9 @@ impl<'a> Curve<'a> {
                     1 => Self::Gamma(f32::from(u16_at(bytes, 12)?) / 256.0),
                     _ => {
                         if bytes[12..]
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|v| u16::from_be_bytes([v[0], v[1]]))
                             .try_fold(0, |previous, value| (value >= previous).then_some(value))
                             .is_none()
@@ -620,7 +622,7 @@ impl RgbToRgbTransform {
         )?;
         let capacity = usize::try_from(output_bytes).map_err(|_| Error::OffsetOverflow)?;
         let mut pixels = Vec::with_capacity(capacity);
-        for pixel in input.chunks_exact(CHANNELS) {
+        for pixel in input.as_chunks::<CHANNELS>().0 {
             let rgb = self.convert_pixel([pixel[0], pixel[1], pixel[2]]);
             pixels.extend_from_slice(&[
                 rgb[0],

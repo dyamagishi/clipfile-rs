@@ -54,7 +54,7 @@ impl PixelPacking {
     /// Color-buffer depth per channel when evenly divisible.
     #[must_use]
     pub const fn buffer_bits_per_channel(&self) -> Option<u32> {
-        if self.raw[2] == 0 || self.buffer_bit_depth() % self.raw[2] != 0 {
+        if self.raw[2] == 0 || !self.buffer_bit_depth().is_multiple_of(self.raw[2]) {
             None
         } else {
             Some(self.buffer_bit_depth() / self.raw[2])
@@ -461,7 +461,7 @@ impl GrayAlpha8Pixel {
 /// Immutable iterator over typed RGBA8 pixels.
 #[derive(Clone, Debug)]
 pub struct Rgba8Pixels<'a> {
-    chunks: std::slice::ChunksExact<'a, u8>,
+    chunks: std::slice::Iter<'a, [u8; 4]>,
 }
 
 impl Iterator for Rgba8Pixels<'_> {
@@ -543,7 +543,7 @@ impl Drop for Rgba8PixelMut<'_> {
 /// Mutable iterator over typed RGBA8 pixels.
 #[derive(Debug)]
 pub struct Rgba8PixelsMut<'a> {
-    chunks: std::slice::ChunksExactMut<'a, u8>,
+    chunks: std::slice::IterMut<'a, [u8; 4]>,
 }
 
 impl<'a> Iterator for Rgba8PixelsMut<'a> {
@@ -674,7 +674,7 @@ impl std::iter::FusedIterator for Gray8PixelsMut<'_> {}
 /// Immutable iterator over typed GrayAlpha8 pixels.
 #[derive(Clone, Debug)]
 pub struct GrayAlpha8Pixels<'a> {
-    chunks: std::slice::ChunksExact<'a, u8>,
+    chunks: std::slice::Iter<'a, [u8; 2]>,
 }
 
 impl Iterator for GrayAlpha8Pixels<'_> {
@@ -740,7 +740,7 @@ impl Drop for GrayAlpha8PixelMut<'_> {
 /// Mutable iterator over typed GrayAlpha8 pixels.
 #[derive(Debug)]
 pub struct GrayAlpha8PixelsMut<'a> {
-    chunks: std::slice::ChunksExactMut<'a, u8>,
+    chunks: std::slice::IterMut<'a, [u8; 2]>,
 }
 
 impl<'a> Iterator for GrayAlpha8PixelsMut<'a> {
@@ -1158,13 +1158,13 @@ impl RasterImage {
     pub fn pixel_iter(&self) -> RasterPixels<'_> {
         match self.format {
             PixelFormat::Rgba8 => RasterPixels::Rgba8(Rgba8Pixels {
-                chunks: self.pixels.chunks_exact(4),
+                chunks: self.pixels.as_chunks::<4>().0.iter(),
             }),
             PixelFormat::Gray8 => RasterPixels::Gray8(Gray8Pixels {
                 values: self.pixels.iter(),
             }),
             PixelFormat::GrayAlpha8 => RasterPixels::GrayAlpha8(GrayAlpha8Pixels {
-                chunks: self.pixels.chunks_exact(2),
+                chunks: self.pixels.as_chunks::<2>().0.iter(),
             }),
         }
     }
@@ -1180,13 +1180,13 @@ impl RasterImage {
     pub fn pixel_iter_mut(&mut self) -> RasterPixelsMut<'_> {
         match self.format {
             PixelFormat::Rgba8 => RasterPixelsMut::Rgba8(Rgba8PixelsMut {
-                chunks: self.pixels.chunks_exact_mut(4),
+                chunks: self.pixels.as_chunks_mut::<4>().0.iter_mut(),
             }),
             PixelFormat::Gray8 => RasterPixelsMut::Gray8(Gray8PixelsMut {
                 values: self.pixels.iter_mut(),
             }),
             PixelFormat::GrayAlpha8 => RasterPixelsMut::GrayAlpha8(GrayAlpha8PixelsMut {
-                chunks: self.pixels.chunks_exact_mut(2),
+                chunks: self.pixels.as_chunks_mut::<2>().0.iter_mut(),
             }),
         }
     }
@@ -1196,7 +1196,7 @@ impl RasterImage {
     pub fn rgba8_pixels(&self) -> Option<Rgba8Pixels<'_>> {
         if self.format == PixelFormat::Rgba8 {
             Some(Rgba8Pixels {
-                chunks: self.pixels.chunks_exact(4),
+                chunks: self.pixels.as_chunks::<4>().0.iter(),
             })
         } else {
             None
@@ -1210,7 +1210,7 @@ impl RasterImage {
     pub fn rgba8_pixels_mut(&mut self) -> Option<Rgba8PixelsMut<'_>> {
         if self.format == PixelFormat::Rgba8 {
             Some(Rgba8PixelsMut {
-                chunks: self.pixels.chunks_exact_mut(4),
+                chunks: self.pixels.as_chunks_mut::<4>().0.iter_mut(),
             })
         } else {
             None
@@ -1247,7 +1247,7 @@ impl RasterImage {
     pub fn gray_alpha8_pixels(&self) -> Option<GrayAlpha8Pixels<'_>> {
         if self.format == PixelFormat::GrayAlpha8 {
             Some(GrayAlpha8Pixels {
-                chunks: self.pixels.chunks_exact(2),
+                chunks: self.pixels.as_chunks::<2>().0.iter(),
             })
         } else {
             None
@@ -1260,7 +1260,7 @@ impl RasterImage {
     pub fn gray_alpha8_pixels_mut(&mut self) -> Option<GrayAlpha8PixelsMut<'_>> {
         if self.format == PixelFormat::GrayAlpha8 {
             Some(GrayAlpha8PixelsMut {
-                chunks: self.pixels.chunks_exact_mut(2),
+                chunks: self.pixels.as_chunks_mut::<2>().0.iter_mut(),
             })
         } else {
             None
@@ -1440,7 +1440,7 @@ impl<'a> RasterEncoder<'a> {
         let mut output = vec![fill; self.tile_bytes];
         if self.format == PixelFormat::Rgba8 {
             let tile_area = self.tile_bytes / self.attributes.packing().total_channels() as usize;
-            for pixel in output[tile_area..].chunks_exact_mut(4) {
+            for pixel in output[tile_area..].as_chunks_mut::<4>().0 {
                 // Native RGBA tiles use alpha + interleaved B/G/R/X. X is
                 // reserved padding, observed as zero in generated documents.
                 pixel[3] = 0;
@@ -3029,7 +3029,7 @@ impl<R: Read + Seek> ClipFile<R> {
             pixels: vec![fill; usize::try_from(output).map_err(|_| Error::OffsetOverflow)?],
         };
         if format == PixelFormat::Gray8 {
-            for p in image.pixels.chunks_exact_mut(4) {
+            for p in image.pixels.as_chunks_mut::<4>().0 {
                 p[3] = 255;
             }
         }
@@ -3300,7 +3300,7 @@ impl<R: Read + Seek> ClipFile<R> {
         }
         let size = u64::from(attributes.bitmap_width())
             .checked_mul(u64::from(attributes.bitmap_height()))
-            .and_then(|pixels| pixels.checked_mul(u64::from(format.bytes_per_pixel())))
+            .and_then(|pixels| pixels.checked_mul(format.bytes_per_pixel()))
             .ok_or(Error::OffsetOverflow)?;
         if size > max_working_bytes {
             return Err(Error::LimitExceeded {
@@ -3843,7 +3843,9 @@ impl<'a> AttributeReader<'a> {
             })?;
         let decoded = String::from_utf16(
             &bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                 .collect::<Vec<_>>(),
         )

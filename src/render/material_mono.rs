@@ -158,7 +158,7 @@ impl Work {
     }
 }
 
-fn matte_gray(pixel: &[u8]) -> u8 {
+fn matte_gray(pixel: &[u8; 4]) -> u8 {
     let [r, g, b, a] = std::array::from_fn::<_, 4, _>(|i| f64::from(pixel[i]) * 16_843_009.0);
     let luma =
         (b.mul_add(0.114478, r.mul_add(0.298912, g * 0.586611)) / 4_294_967_295.0).clamp(0.0, 1.0);
@@ -181,7 +181,7 @@ fn extract_pixels(
     let black_fill = effect.black_fill_enabled_raw() == 1;
     let black_threshold = effect.black_fill_threshold_word_raw().to_be_bytes()[0];
     let radius = 1 + usize::from(line_width != 0);
-    let mut gray: Vec<_> = pixels.chunks_exact(4).map(matte_gray).collect();
+    let mut gray: Vec<_> = pixels.as_chunks::<4>().0.iter().map(matte_gray).collect();
     let mut work = Work::new();
     let [left, top, right, bottom] = bounds;
     work.read(
@@ -195,7 +195,13 @@ fn extract_pixels(
     let (high, low) = work.thresholds((right - left) * (bottom - top), density, garbage);
     // Native Original statistics precede the masked-image work plane.
     if let Some(mask) = source_mask {
-        for (index, (pixel, value)) in pixels.chunks_exact_mut(4).zip(&mut gray).enumerate() {
+        for (index, (pixel, value)) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&mut gray)
+            .enumerate()
+        {
             let x = index % width;
             let y = index / width;
             pixel[3] = (u32::from(pixel[3]) * u32::from(mask(x, y)) / 255) as u8;
@@ -205,7 +211,7 @@ fn extract_pixels(
     // The histogram uses the unposterized original-image extent.
     // Posterization affects work pixels and retained alpha afterward.
     if effect.posterization_enabled_raw() == 1 {
-        for (pixel, value) in pixels.chunks_exact_mut(4).zip(&mut gray) {
+        for (pixel, value) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&mut gray) {
             let luma = (298_912 * u32::from(pixel[0])
                 + 586_611 * u32::from(pixel[1])
                 + 114_478 * u32::from(pixel[2]))

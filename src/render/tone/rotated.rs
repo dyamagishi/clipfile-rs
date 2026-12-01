@@ -190,10 +190,10 @@ impl Screen {
 
     fn neighbor(&self, mut x: i32, mut y: i32) -> usize {
         for _ in 0..4 {
-            if let Some(index) = self.index(x, y) {
-                if self.values[index] >= 0 {
-                    return index;
-                }
+            if let Some(index) = self.index(x, y)
+                && self.values[index] >= 0
+            {
+                return index;
             }
             // Adjacent-cell search has a fixed geometric order. Periodic
             // duplicates remain distinct while they are inside the raster.

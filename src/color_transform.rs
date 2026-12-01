@@ -233,7 +233,7 @@ fn header(b: &[u8], space: &[u8; 4], pcs: &[u8; 4]) -> ParseResult<()> {
         let offset = u32_at(b, at + 4)? as usize;
         let length = u32_at(b, at + 8)? as usize;
         if offset < 132 + count * 12
-            || offset % 4 != 0
+            || !offset.is_multiple_of(4)
             || offset.checked_add(length).is_none_or(|end| end > b.len())
         {
             return Err("ICC tag is outside payload");
@@ -651,7 +651,7 @@ impl CmykToRgbTransform {
         )?;
         let capacity = usize::try_from(bytes).map_err(|_| Error::OffsetOverflow)?;
         let mut pixels = Vec::with_capacity(capacity);
-        for ink in cmyk.chunks_exact(CHANNELS) {
+        for ink in cmyk.as_chunks::<CHANNELS>().0 {
             let rgb = self.convert_pixel([ink[0], ink[1], ink[2], ink[3]]);
             pixels.extend_from_slice(&[
                 rgb[0],
@@ -768,8 +768,8 @@ mod tests {
             .collect();
         let rgb = transform.convert_pixel(ink);
         let converted = transform.convert_cmyka8(&source, 256, 1).unwrap();
-        for (alpha, pixel) in converted.pixels().chunks_exact(4).enumerate() {
-            assert_eq!(pixel, [rgb[0], rgb[1], rgb[2], alpha as u8]);
+        for (alpha, pixel) in converted.pixels().as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(*pixel, [rgb[0], rgb[1], rgb[2], alpha as u8]);
         }
         let opaque = transform.convert_cmyk8(&ink, 1, 1).unwrap();
         assert_eq!(opaque.pixels(), [rgb[0], rgb[1], rgb[2], 255]);

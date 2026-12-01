@@ -7,7 +7,7 @@ pub(super) fn validate_monochrome_cache(image: &RasterImage, layer_id: i64) -> R
     // The qualified cache has binary alpha and visible black/white pixels.
     // Metadata-only edits can leave an unreduced cache: never threshold that
     // stale cache here or accept it as a saved monochrome result.
-    if !image.pixels().chunks_exact(4).all(|pixel| {
+    if !image.pixels().as_chunks::<4>().0.iter().all(|pixel| {
         pixel[3] == 0
             || pixel[3] == 255 && (pixel[..3] == [0, 0, 0] || pixel[..3] == [255, 255, 255])
     }) {

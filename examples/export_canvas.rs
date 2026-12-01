@@ -146,11 +146,18 @@ fn is_rgb_icc_payload(bytes: &[u8]) -> bool {
     if table_end > bytes.len() as u64 {
         return false;
     }
-    bytes[132..table_end as usize].chunks_exact(12).all(|tag| {
-        let offset = u64::from(u32::from_be_bytes(tag[4..8].try_into().unwrap()));
-        let size = u64::from(u32::from_be_bytes(tag[8..12].try_into().unwrap()));
-        offset >= table_end && offset % 4 == 0 && size >= 8 && offset + size <= bytes.len() as u64
-    })
+    bytes[132..table_end as usize]
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .all(|tag| {
+            let offset = u64::from(u32::from_be_bytes(tag[4..8].try_into().unwrap()));
+            let size = u64::from(u32::from_be_bytes(tag[8..12].try_into().unwrap()));
+            offset >= table_end
+                && offset % 4 == 0
+                && size >= 8
+                && offset + size <= bytes.len() as u64
+        })
 }
 
 #[cfg(test)]

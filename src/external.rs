@@ -419,7 +419,7 @@ fn looks_like_block_data(prefix: &[u8]) -> bool {
 }
 
 fn is_zlib_header(prefix: [u8; 2]) -> bool {
-    prefix[0] & 0x0f == 8 && u16::from_be_bytes(prefix) % 31 == 0
+    prefix[0] & 0x0f == 8 && u16::from_be_bytes(prefix).is_multiple_of(31)
 }
 
 fn parse_block_data<R: Read + Seek>(

@@ -640,8 +640,10 @@ impl TimeLapseFrameScanner {
 
         let words = self
             .record_header
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
             .collect::<Vec<_>>();
         let words: [u32; 7] = words.try_into().expect("validated 28-byte header");
         if u64::from(words[1]) != encoded_size.saturating_add(16) {

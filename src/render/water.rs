@@ -64,7 +64,7 @@ fn prepare_with_bounds(
     let width = image.width() as usize;
     let height = image.height() as usize;
     let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
-    for (index, pixel) in image.pixels().chunks_exact(4).enumerate() {
+    for (index, pixel) in image.pixels().as_chunks::<4>().0.iter().enumerate() {
         if pixel[3] == 0 {
             continue;
         }
@@ -327,8 +327,10 @@ mod tests {
         apply(&mut visible, plan);
         for (a, b) in hidden
             .pixels()
-            .chunks_exact(4)
-            .zip(visible.pixels().chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(visible.pixels().as_chunks::<4>().0)
         {
             assert_eq!(a[3], b[3]);
             if a[3] != 0 {

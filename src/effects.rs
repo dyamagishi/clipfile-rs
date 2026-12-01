@@ -604,7 +604,7 @@ impl LayerEffects {
         if p.len() != count.checked_mul(8)?.checked_add(8)? {
             return None;
         }
-        Some(p[8..].chunks_exact(8).map(|pair| {
+        Some(p[8..].as_chunks::<8>().0.iter().map(|pair| {
             [
                 u32::from_be_bytes(pair[..4].try_into().unwrap()),
                 u32::from_be_bytes(pair[4..].try_into().unwrap()),
@@ -658,7 +658,7 @@ impl LayerEffects {
         &self,
     ) -> Option<impl ExactSizeIterator<Item = [u32; 2]> + '_> {
         let p = self.line_parameters()?;
-        Some(p[88..].chunks_exact(8).map(|pair| {
+        Some(p[88..].as_chunks::<8>().0.iter().map(|pair| {
             [
                 u32::from_be_bytes(pair[..4].try_into().unwrap()),
                 u32::from_be_bytes(pair[4..].try_into().unwrap()),
@@ -1290,9 +1290,11 @@ fn parse_effects(raw: Vec<u8>) -> Result<LayerEffects> {
                 return Err(effect_error("truncated record name"));
             };
             if !name_bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .zip(expected.bytes())
-                .all(|(word, ascii)| word == [0, ascii])
+                .all(|(word, ascii)| *word == [0, ascii])
             {
                 break;
             }

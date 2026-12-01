@@ -25,7 +25,7 @@ pub(super) fn expand_edge(
     let color = effect
         .rgb_raw()
         .map(|word| (f64::from(word) * 255.0 / f64::from(u32::MAX)).round() as u8);
-    for pixel in output.chunks_exact_mut(4) {
+    for pixel in output.as_chunks_mut::<4>().0 {
         pixel[..3].copy_from_slice(&color);
     }
     let mut kernel = Vec::new();
@@ -43,7 +43,7 @@ pub(super) fn expand_edge(
             }
         }
     }
-    for (index, source) in image.pixels().chunks_exact(4).enumerate() {
+    for (index, source) in image.pixels().as_chunks::<4>().0.iter().enumerate() {
         if source[3] == 0 {
             continue;
         }
@@ -63,7 +63,7 @@ pub(super) fn expand_edge(
             output[target] = output[target].max(alpha);
         }
     }
-    for (index, source) in image.pixels().chunks_exact(4).enumerate() {
+    for (index, source) in image.pixels().as_chunks::<4>().0.iter().enumerate() {
         if source[3] == 0 {
             continue;
         }
@@ -75,7 +75,7 @@ pub(super) fn expand_edge(
         // alpha / output-alpha color weight, including its zero-underlay path.
         output[target + 3] =
             edge_underlay_alpha(u32::from(source[3]), u32::from(output[target + 3])) as u8;
-        super::normal_over(&mut output[target..target + 4], source.try_into().unwrap());
+        super::normal_over(&mut output[target..target + 4], *source);
     }
     RasterImage::from_pixels(width, height, PixelFormat::Rgba8, output)
 }
@@ -204,7 +204,7 @@ pub(super) fn expand_tone_envelope(
     let color = effect
         .rgb_raw()
         .map(|word| (f64::from(word) * 255.0 / f64::from(u32::MAX)).round() as u8);
-    for pixel in output.chunks_exact_mut(4) {
+    for pixel in output.as_chunks_mut::<4>().0 {
         pixel[..3].copy_from_slice(&color);
     }
     let mut kernel = Vec::new();
@@ -217,7 +217,7 @@ pub(super) fn expand_tone_envelope(
             }
         }
     }
-    for (index, pixel) in image.pixels().chunks_exact(4).enumerate() {
+    for (index, pixel) in image.pixels().as_chunks::<4>().0.iter().enumerate() {
         if pixel[3] == 0 {
             continue;
         }

@@ -5050,7 +5050,7 @@ fn normalize_uuid(bytes: &[u8]) -> Result<[u8; 16]> {
         )));
     }
     let mut uuid = [0_u8; 16];
-    for (index, pair) in hex.chunks_exact(2).enumerate() {
+    for (index, pair) in hex.as_chunks::<2>().0.iter().enumerate() {
         uuid[index] = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
     }
     Ok(uuid)
@@ -5359,7 +5359,9 @@ fn read_utf16be_value(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result<
         .filter(|_| end <= limit)
         .ok_or_else(|| animation_error("truncated UTF-16BE TrackValueMap string"))?;
     let units = encoded
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]));
     let value = char::decode_utf16(units)
         .collect::<std::result::Result<String, _>>()

@@ -10,9 +10,11 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 fn named(bytes: &[u8], offset: usize, name: &str) -> bool {
     word(bytes, offset) as usize == name.len()
         && bytes[offset + 4..offset + 4 + name.len() * 2]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(name.bytes())
-            .all(|(pair, expected)| pair == [0, expected])
+            .all(|(pair, expected)| *pair == [0, expected])
 }
 
 fn solid_layout(bytes: &[u8]) -> bool {
@@ -56,7 +58,9 @@ fn solid_layout(bytes: &[u8]) -> bool {
     }
     if bytes[66..78] != bytes[284..296]
         || bytes[66..78]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|channel| channel.iter().any(|v| *v != channel[0]))
         || [word(bytes, 158), word(bytes, 162), word(bytes, 166)] != [0, 0, 1]
         || word(bytes, 280) != 1

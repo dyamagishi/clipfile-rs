@@ -608,7 +608,7 @@ fn parse_correction(bytes: &[u8], limits: Limits) -> Result<Correction> {
 }
 
 fn parse_levels(parser: &mut Parser<'_>, limits: Limits) -> Result<Correction> {
-    if parser.remaining() % LEVEL_RECORD_SIZE != 0 {
+    if !parser.remaining().is_multiple_of(LEVEL_RECORD_SIZE) {
         return Err(correction_error(
             "level section is not a whole number of channel records",
         ));
@@ -635,7 +635,7 @@ fn parse_levels(parser: &mut Parser<'_>, limits: Limits) -> Result<Correction> {
 }
 
 fn parse_tone_curves(parser: &mut Parser<'_>, limits: Limits) -> Result<Correction> {
-    if parser.remaining() % TONE_CURVE_RECORD_SIZE != 0 {
+    if !parser.remaining().is_multiple_of(TONE_CURVE_RECORD_SIZE) {
         return Err(correction_error(
             "tone-curve section is not a whole number of channel records",
         ));
