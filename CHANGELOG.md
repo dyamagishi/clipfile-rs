@@ -7,6 +7,45 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- 実験的な `render` feature と `render_canvas`、描画設定・リソース報告API。
+  保存済みキャッシュからの静止画合成を行い、未対応状態は明示的に拒否する。
+- raw値と制限を保持する色設定・レイヤー効果metadata API、および明示的な
+  RGB/CMYK ICC変換API。CSPとの互換性の実測範囲は合成ガイドに記載する。
+- Typed line-extraction controls and saved precision selectors, plus measured
+  RGB8 raster evaluation for width adjustments 0 through 5, optional
+  posterization with 1 through 8 bounded nodes and the default variant. A
+  borrowed node iterator retains variable-length metadata, including unknown
+  words. Posterization quantizes luminance and
+  transparency before extraction. Other contexts continue to return unsupported errors.
+- Optional `build` feature and `RasterDocumentBuilder` for template-free RGBA
+  documents with positioned raster layers, opacity, nested folders, mipmap
+  metadata, thumbnails, and generated or explicit PNG previews.
+- PNG/directory `build_raster` example supporting clip-file legacy/version-2
+  metadata, canvas sizing, name/natural ordering, and glob filtering.
+- 外部ファイルや別リポジトリを必要としない、生成データによるbuilder・CLI・
+  公開canvas合成APIの回帰テスト。
+
+### Changed
+
+- `build_raster` のディレクトリ入力は指定した名前順・自然順とglobに従う。
+  特定のファイル名の優先や `combine*.png` の暗黙の除外を廃止した。
+- 外部CSP corpusのignored testとPython-builder比較スクリプトを廃止した。
+  通常の回帰検証は内部で入力を生成し、過去のCSP実測記録とは区別する。
+
+### Fixed
+
+- builderが効果なしのmetadataを明示するようにし、生成した文書を厳密な
+  `render_canvas` で読めない問題を修正した。
+- builderの負の配置座標がrender cacheのオフセットで相殺される問題を修正した。
+- Animation reading now selects tracks through the requested timeline's
+  `FirstTrack` chain instead of requiring every track in its bank to belong to
+  that timeline. Independent timelines sharing a bank no longer fail validation.
+- Image-cel tracks without an `ImageCelName` curve now remain readable with
+  empty selection keys. Other curves and inline saved values are preserved
+  without inventing a timeline-wide cel selection.
+
 ## [clipfile-svg 0.1.1] - 2026-08-04
 
 ### Added

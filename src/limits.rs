@@ -16,6 +16,8 @@ pub struct Limits {
     max_text_objects: u64,
     max_correction_bytes: u64,
     max_correction_items: u64,
+    max_layer_effect_bytes: u64,
+    max_color_settings_bytes: u64,
     max_ruler_data_bytes: u64,
     max_ruler_items: u64,
     max_animation_bytes: u64,
@@ -118,6 +120,18 @@ impl Limits {
     #[must_use]
     pub const fn max_correction_items(&self) -> u64 {
         self.max_correction_items
+    }
+
+    /// Maximum accepted size of one layer-effect parameter payload.
+    #[must_use]
+    pub const fn max_layer_effect_bytes(&self) -> u64 {
+        self.max_layer_effect_bytes
+    }
+
+    /// Maximum aggregate profile, profile-name and color-adjustment payload size.
+    #[must_use]
+    pub const fn max_color_settings_bytes(&self) -> u64 {
+        self.max_color_settings_bytes
     }
 
     /// Returns the maximum accepted size of one ruler data payload.
@@ -291,6 +305,20 @@ impl Limits {
         self
     }
 
+    /// Sets the maximum accepted size of one layer-effect parameter payload.
+    #[must_use]
+    pub const fn with_max_layer_effect_bytes(mut self, value: u64) -> Self {
+        self.max_layer_effect_bytes = value;
+        self
+    }
+
+    /// Sets the aggregate allocation limit for one canvas's color metadata.
+    #[must_use]
+    pub const fn with_max_color_settings_bytes(mut self, value: u64) -> Self {
+        self.max_color_settings_bytes = value;
+        self
+    }
+
     /// Sets the maximum accepted size of one ruler data payload.
     #[must_use]
     pub const fn with_max_ruler_data_bytes(mut self, value: u64) -> Self {
@@ -387,6 +415,8 @@ impl Default for Limits {
             max_text_objects: 1_000_000,
             max_correction_bytes: 64 * 1024 * 1024,
             max_correction_items: 1_000_000,
+            max_layer_effect_bytes: 64 * 1024 * 1024,
+            max_color_settings_bytes: 16 * 1024 * 1024,
             max_ruler_data_bytes: 64 * 1024 * 1024,
             max_ruler_items: 1_000_000,
             max_animation_bytes: 256 * 1024 * 1024,

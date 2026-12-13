@@ -34,6 +34,8 @@ Implemented:
 - bounded UTF-8 text-layer content with opaque per-object attributes; and
 - bounded correction-layer decoding for all nine observed adjustment kinds,
   with raw payload preservation; and
+- bounded layer-effect and canvas color-profile metadata with raw-value
+  preservation; and
 - optional timeline, generic primary and double-precision secondary
   action-mixer curves, image-cel selection, audio/play-time curve decoding,
   and typed inline track values; and
@@ -42,18 +44,22 @@ Implemented:
 - optional validated time-lapse manager/record/blob chains with bounded reads
   and streaming decompression, plus streaming internal WebP frame indexing; and
 - optional `Offscreen.Attribute`, zlib tile, and RGBA/grayscale/gray-alpha
-  raster decoding, with opt-in image-rs conversion; and
+  raster decoding, including packed monochrome tiles; and
+- optional canvas and layer PNG export with closed balloon paths, saved text
+  rasters, horizontal and vertical text fallback, and layer borders; and
 - opt-in validated container rewriting with editable SQLite metadata,
   byte-preserving external bodies, repaired absolute offsets, CSP-compatible
   block checksums, plain-raster-layer template cloning, text-object lifecycle,
   vector-stroke clone/removal, and conservative animation key/track lifecycle.
+- opt-in template-free raster document creation with positioned layers, nested
+  folders, opacity, thumbnails, and PNG previews (unreleased `build` feature).
 
 Not implemented yet:
 
-- full-fidelity vector-brush rendering, semantic text-attribute decoding, 3D
+- full-fidelity vector-brush rendering, complete text-attribute decoding, 3D
   data, or time-lapse playback/timestamp semantics; and
-- template-free arbitrary object creation and full-fidelity style, brush,
-  raster-cache, and animation-metadata encoders.
+- template-free arbitrary vector/text/animation object creation and full-fidelity
+  style, brush, raster-cache, and animation-metadata encoders.
 
 See [the format analysis](docs/format-analysis.md) and
 [the implementation plan](docs/implementation-plan.md) for the research status
@@ -63,6 +69,13 @@ lossless geometry/style boundary. The workspace's separate `clipfile-svg`
 crate provides loss-aware streaming SVG output without coupling SVG types to
 the core format model. Unresolved details are tracked in [the open-questions
 log](docs/open-questions.md).
+
+[The raster building guide](docs/building.md) covers template-free document
+creation and the self-contained generation tests.
+[The experimental compositing guide](docs/compositing.md) covers the unreleased
+`render` feature, strict cached-canvas API, and bounded CSP validation scope.
+The `export_canvas` example uses `ClipFile::render_canvas` to write PNGs,
+including supported balloon and text objects when a leaf cache is unavailable.
 
 ## Installation
 
@@ -187,6 +200,21 @@ threshold, and gradient map. Raw fixed-point words and the complete source
 payload remain available, and future kind values use an opaque bounded
 fallback.
 
+`Database::layer_color_effect` reads enabled main/sub color words, and
+`layer_effects` preserves versioned effect sections with typed outer-edge,
+watercolor, tone, texture and line views. `line_extraction_precision_raw` reads
+the separate precision selector without normalizing unknown values.
+`line_extraction_precision_flag_raw` retains its separate initialization flag.
+`LayerEffects::line_posterization_points_raw` borrows variable-length line
+posterization nodes as input-position/output-density pairs, preserving unknown
+words and empty lists independently of rendering support.
+`canvas_color_settings` reads bounded profile names/ICC bytes, raw proof
+selectors and opaque color-adjustment payloads without looking up host profiles
+or applying a transform. `simulation_intent()` interprets CSP's canonical
+selectors through `ProofRenderingIntent`; raw values remain available.
+Experimental pixel evaluation and its known failures
+are described in [compositing.md](docs/compositing.md).
+
 `xdts` 機能を有効にするとタイムラインを XDTS v5 に出力できます。使い方は [XDTS 出力](examples/README.md#xdts-出力) を参照してください。
 
 The `animation` feature reads validated timeline ranges and resolves tracks to
@@ -280,7 +308,7 @@ but coverage of the full format is still incomplete.
 
 ## Development
 
-The minimum supported Rust version is 1.85. CI checks stable Rust on Linux,
+The minimum supported Rust version is 1.89. CI checks stable Rust on Linux,
 Windows, and macOS, as well as the declared MSRV. Contributor and release
 instructions are in [CONTRIBUTING.md](CONTRIBUTING.md) and
 [docs/development.md](docs/development.md).

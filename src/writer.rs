@@ -1050,7 +1050,7 @@ impl<R: Read + Seek> ClipWriter<'_, R> {
             reason: "source has no SQLite chunk".to_owned(),
         })?;
 
-        let working = clone_database(self.database.connection())?;
+        let mut working = clone_database(self.database.connection_mut())?;
         insert_external_index_rows(&working, &self.external_additions, &external_offsets)?;
         repair_external_offsets(&working, &external_offsets)?;
         quick_check_connection(&working)?;
@@ -1300,7 +1300,7 @@ fn open_editable_database<R: Read + Seek>(source: &mut ClipFile<R>) -> Result<Da
     Database::from_connection(connection)
 }
 
-fn clone_database(source: &Connection) -> Result<Connection> {
+fn clone_database(source: &mut Connection) -> Result<Connection> {
     let bytes = source.serialize(MAIN_DB)?;
     let mut clone = Connection::open_in_memory()?;
     clone.deserialize_read_exact(MAIN_DB, &*bytes, bytes.len(), false)?;
@@ -1572,7 +1572,7 @@ mod tests {
         let header_payload_size = 40_u64;
         let external_offset = ROOT_HEADER_SIZE + CHUNK_HEADER_SIZE + header_payload_size;
 
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE ExternalChunk (ExternalID BLOB NOT NULL, Offset INTEGER NOT NULL);

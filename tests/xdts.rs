@@ -58,7 +58,7 @@ fn push_chunk(bytes: &mut Vec<u8>, tag: &[u8; 8], payload: &[u8]) {
 }
 
 fn synthetic_clip() -> ClipFile<Cursor<Vec<u8>>> {
-    let database = Connection::open_in_memory().unwrap();
+    let mut database = Connection::open_in_memory().unwrap();
     database.execute_batch(
         "CREATE TABLE TimeLine (MainId, BankId, TimeLineName, FrameRate, StartFrame, EndFrame, FirstTrack);
          INSERT INTO TimeLine VALUES (3, 1, '予備', 24, 0, 5, 24), (7, 1, '架空のカット', 24, -4, 48, 20);

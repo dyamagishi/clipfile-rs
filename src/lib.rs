@@ -10,13 +10,21 @@
 
 #[cfg(feature = "animation")]
 mod animation;
+#[cfg(feature = "build")]
+mod builder;
 #[cfg(feature = "sqlite")]
 mod cmc;
+#[cfg(feature = "sqlite")]
+mod color;
+#[cfg(feature = "render")]
+mod color_transform;
 mod container;
 #[cfg(feature = "sqlite")]
 mod correction;
 #[cfg(feature = "sqlite")]
 mod database;
+#[cfg(feature = "sqlite")]
+mod effects;
 mod error;
 mod external;
 mod limits;
@@ -24,6 +32,8 @@ mod limits;
 mod model;
 #[cfg(any(feature = "raster", feature = "write"))]
 mod raster;
+#[cfg(feature = "render")]
+mod render;
 #[cfg(feature = "sqlite")]
 mod ruler;
 #[cfg(feature = "sqlite")]
@@ -51,8 +61,16 @@ pub use animation::{
     AnimationCurveKeyframeInsert, AnimationTrackCloneSummary, AnimationTrackRemovalSummary,
     ImageCelTrackCloneOptions, ImageCelTrackKeyframe,
 };
+#[cfg(feature = "build")]
+pub use builder::{RasterDocumentBuilder, RasterLayerOptions};
 #[cfg(feature = "sqlite")]
 pub use cmc::{CmcFile, CmcNode};
+#[cfg(feature = "sqlite")]
+pub use color::{CanvasColorSettings, ColorProfileData, ProofRenderingIntent};
+#[cfg(feature = "render")]
+pub use color_transform::{
+    CmykToRgbTransform, ColorTransformMode, ColorTransformOptions, RgbToRgbTransform,
+};
 pub use container::{
     CHUNK_HEADER_SIZE, ChunkHeader, ChunkIter, ChunkKind, ClipFile, ExternalChunkHeader,
     FileHeader, ROOT_HEADER_SIZE, RootHeader, ValidationSummary,
@@ -67,6 +85,11 @@ pub use database::{
     ColumnSchema, Database, DatabaseSchema, ExternalChunkRecord, ExternalReferenceColumn,
     TableSchema,
 };
+#[cfg(feature = "sqlite")]
+pub use effects::{
+    LayerColorEffect, LayerEdgeEffect, LayerEffectSection, LayerEffects, LayerLineEffect,
+    LayerTextureEffect, LayerToneEffect, LayerWaterEdgeEffect,
+};
 pub use error::{Error, Result};
 pub use external::{
     Block, BlockData, BlockParameters, BlockPayload, ByteOrder, ExternalBody, ExternalObject,
@@ -80,8 +103,11 @@ pub use raster::{
     DecodedTile, Gray8Pixel, Gray8PixelMut, Gray8Pixels, Gray8PixelsMut, GrayAlpha8Pixel,
     GrayAlpha8PixelMut, GrayAlpha8Pixels, GrayAlpha8PixelsMut, OffscreenAttributes, PixelFormat,
     PixelPacking, RasterDataState, RasterImage, RasterPixel, RasterPixelMut, RasterPixels,
-    RasterPixelsMut, RasterSource, Rgba8Pixel, Rgba8PixelMut, Rgba8Pixels, Rgba8PixelsMut,
+    RasterPixelsMut, RasterRegion, RasterSource, Rgba8Pixel, Rgba8PixelMut, Rgba8Pixels,
+    Rgba8PixelsMut,
 };
+#[cfg(feature = "render")]
+pub use render::{CanvasRender, PaperPolicy, RenderOptions, RenderReport};
 #[cfg(feature = "sqlite")]
 pub use ruler::{
     Ruler, RulerCurveData, RulerCurvePoint, RulerKind, RulerLayerData, RulerPoint, RulerVanishPoint,

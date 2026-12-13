@@ -4,15 +4,17 @@
 
 - workspace crate: `clipfile 1.1.0`、`clipfile-svg 0.1.0`
 - edition: Rust 2024
-- MSRV: Rust 1.85
+- MSRV: Rust 1.89
 - license: MIT
 - 既定featureの依存: なし
 - `sqlite` feature: `rusqlite` と同梱SQLite（システムのSQLite開発環境は不要）
 - `raster` feature: `sqlite` + pure-Rust zlib展開
+- `render` feature: `raster` + 実験的な厳密な静止画合成（CSP 5.1.5 EXの固定707条件は過去の実測記録。現在の回帰検証は内部生成データを使用し、未測定条件は未検証）
 - `image` feature: `raster` + image-rs `DynamicImage` 変換とPNG codec
 - `animation` feature: `sqlite` + BINCタイムライン曲線
 - `timelapse` feature: `sqlite` + zlibタイムラプスBLOB
 - `write` feature: `sqlite` + zlib再圧縮と検証済みcontainer再構築
+- `build` feature: `write` + `image` + テンプレート不要のラスタ文書生成
 
 CIはLinux、Windows、macOSのstableとLinuxのMSRVでテストし、fmt、Clippy、rustdoc、`cargo package` も検証する。DependabotはCargo依存とGitHub Actionsを週次確認する。
 
@@ -44,6 +46,22 @@ cargo run --features raster --example inspect -- tester/data/example.clip --rast
 - commit前に `git status --ignored --short tester/` と `cargo package --list` で混入がないことを確認する。
 - 文書化するのは匿名IDまたは集計値、形式上必要な構造・数値だけとする。
 - 元ファイル名、作品名、レイヤー名、ユーザー名、絶対パス、画面に表示された最近使った場所をdocs・テスト名・commit messageへ記録しない。
+
+### 内部生成fixtureによる通常回帰
+
+`tests/render_canvas.rs` は、テスト内で生成した小さなfixtureを使い、保存・再読込から
+canvas合成までを検証する。外部リポジトリ、実作品の`.clip`、参照PNG、外部renderer、
+ホスト固有の環境変数は不要であり、通常のall-featuresテストにも含まれる。
+個別には次で実行する。
+
+```console
+cargo test --features build,render --test render_canvas --locked
+```
+
+内部回帰は、生成した入力に対する実装上の期待画素と診断を確認する。
+CLIP STUDIO PAINTでの実測や出力比較を代替するものではなく、通常CIの成功から
+CSP互換性や未測定条件への対応を主張しない。CSP実測で得た知見と、内部生成fixtureで
+保証する範囲を区別して記録する。
 
 ## crates.io公開
 

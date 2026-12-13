@@ -21,6 +21,10 @@ const MODERN_NORMAL_RADIUS_OFFSET: usize = 80;
 const FRAME_BRUSH_ID_OFFSET: usize = 76;
 const FRAME_FILL_STYLE_ID_OFFSET: usize = 80;
 const FRAME_RADIUS_OFFSET: usize = 84;
+const EXTENDED_FRAME_PAINT_FLAGS_OFFSET: usize = 76;
+const EXTENDED_FRAME_BRUSH_ID_OFFSET: usize = 80;
+const EXTENDED_FRAME_FILL_STYLE_ID_OFFSET: usize = 84;
+const EXTENDED_FRAME_RADIUS_OFFSET: usize = 88;
 
 const POINT_WIDTH_FACTOR_OFFSET: usize = 56;
 const POINT_OPACITY_FACTOR_OFFSET: usize = 60;
@@ -81,6 +85,7 @@ pub(crate) struct DecodedStrokeStyle {
     pub(crate) brush_id: u32,
     pub(crate) brush_radius: Option<f64>,
     pub(crate) fill_style_id: Option<u32>,
+    pub(crate) frame_paint_flags: Option<u32>,
     /// The additional modern-normal word at offset 76 has no confirmed
     /// semantic name, but retaining it here avoids silently conflating the
     /// 88- and 92-byte normal layouts.
@@ -158,7 +163,10 @@ pub(crate) const fn is_supported_semantic_layout(layout: SemanticLayout, flags: 
             layout.header_size == 76 && layout.point_section_size == 72
         }
         Some(DecodedStrokeKind::Frame) => {
-            layout.header_size == 96 && layout.point_section_size == 72
+            matches!(
+                (layout.header_size, layout.point_section_size),
+                (96, 72) | (100, 76)
+            )
         }
         None => false,
     };
@@ -203,12 +211,12 @@ pub(crate) fn decode_stroke_style(
     validate_unit_f64(stroke_opacity, "stroke opacity")?;
     let base_brush_id = read_u32(header, BASE_BRUSH_ID_OFFSET, "base brush identifier")?;
 
-    let (brush_id, brush_radius, fill_style_id, modern_normal_extra) =
+    let (brush_id, brush_radius, fill_style_id, modern_normal_extra, frame_paint_flags) =
         match (kind, layout.header_size) {
             (DecodedStrokeKind::Normal, 88) => {
                 let radius = read_f64(header, LEGACY_NORMAL_RADIUS_OFFSET, "brush radius")?;
                 validate_nonnegative_f64(radius, "brush radius")?;
-                (base_brush_id, Some(radius), None, None)
+                (base_brush_id, Some(radius), None, None, None)
             }
             (DecodedStrokeKind::Normal, 92) => {
                 let extra = read_u32(
@@ -218,9 +226,9 @@ pub(crate) fn decode_stroke_style(
                 )?;
                 let radius = read_f64(header, MODERN_NORMAL_RADIUS_OFFSET, "brush radius")?;
                 validate_nonnegative_f64(radius, "brush radius")?;
-                (base_brush_id, Some(radius), None, Some(extra))
+                (base_brush_id, Some(radius), None, Some(extra), None)
             }
-            (DecodedStrokeKind::Ruler, 76) => (base_brush_id, None, None, None),
+            (DecodedStrokeKind::Ruler, 76) => (base_brush_id, None, None, None, None),
             (DecodedStrokeKind::Frame, 96) => {
                 let frame_brush_id =
                     read_u32(header, FRAME_BRUSH_ID_OFFSET, "frame brush identifier")?;
@@ -231,7 +239,39 @@ pub(crate) fn decode_stroke_style(
                 )?;
                 let radius = read_f64(header, FRAME_RADIUS_OFFSET, "frame brush radius")?;
                 validate_nonnegative_f64(radius, "frame brush radius")?;
-                (frame_brush_id, Some(radius), Some(fill_style_id), None)
+                (
+                    frame_brush_id,
+                    Some(radius),
+                    Some(fill_style_id),
+                    None,
+                    None,
+                )
+            }
+            (DecodedStrokeKind::Frame, 100) => {
+                let paint_flags = read_u32(
+                    header,
+                    EXTENDED_FRAME_PAINT_FLAGS_OFFSET,
+                    "frame paint flags",
+                )?;
+                let frame_brush_id = read_u32(
+                    header,
+                    EXTENDED_FRAME_BRUSH_ID_OFFSET,
+                    "frame brush identifier",
+                )?;
+                let fill_style_id = read_u32(
+                    header,
+                    EXTENDED_FRAME_FILL_STYLE_ID_OFFSET,
+                    "frame fill-style identifier",
+                )?;
+                let radius = read_f64(header, EXTENDED_FRAME_RADIUS_OFFSET, "frame brush radius")?;
+                validate_nonnegative_f64(radius, "frame brush radius")?;
+                (
+                    frame_brush_id,
+                    Some(radius),
+                    Some(fill_style_id),
+                    None,
+                    Some(paint_flags),
+                )
             }
             _ => unreachable!("supported semantic layout has a correlated header"),
         };
@@ -245,6 +285,7 @@ pub(crate) fn decode_stroke_style(
         brush_id,
         brush_radius,
         fill_style_id,
+        frame_paint_flags,
         modern_normal_extra,
     }))
 }

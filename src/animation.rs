@@ -956,13 +956,17 @@ impl CelTrack {
         self.layer_id
     }
 
-    /// Sorted cel-selection keys.
+    /// Sorted cel-selection keys, or an empty slice when no `ImageCelName`
+    /// curve is stored. Inline saved values remain on [`AnimationTrack::values`].
     #[must_use]
     pub fn keyframes(&self) -> &[CelKeyframe] {
         &self.keyframes
     }
 
     /// Returns the active cel tag at a display-frame position.
+    ///
+    /// Returns `None` when no selection keys are stored; an inline saved value
+    /// is not assumed to apply throughout the timeline.
     #[must_use]
     pub fn cel_at_frame(&self, display_frame: f64, frame_rate: f64) -> Option<&str> {
         if !display_frame.is_finite() || !frame_rate.is_finite() || frame_rate <= 0.0 {
@@ -1786,31 +1790,27 @@ impl<R: Read + Seek> ClipFile<R> {
                 let layer_id = layer_id.ok_or_else(|| {
                     animation_error(format!("cel track {} has no layer UUID", source.id))
                 })?;
-                let curve = curves
-                    .iter()
-                    .find(|curve| curve.kind == "ImageCelName")
-                    .ok_or_else(|| {
-                        animation_error(format!(
-                            "cel track {} mixer has no ImageCelName curve",
-                            source.id
-                        ))
-                    })?;
-                let keyframes = curve
-                    .keyframes
-                    .iter()
-                    .map(|key| {
-                        Ok(CelKeyframe {
-                            time_60hz: key.time_60hz,
-                            value: key.value,
-                            tag: key.tag.clone().ok_or_else(|| {
-                                animation_error(format!(
-                                    "cel track {} ImageCelName key has no tag",
-                                    source.id
-                                ))
-                            })?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let keyframes =
+                    if let Some(curve) = curves.iter().find(|curve| curve.kind == "ImageCelName") {
+                        curve
+                            .keyframes
+                            .iter()
+                            .map(|key| {
+                                Ok(CelKeyframe {
+                                    time_60hz: key.time_60hz,
+                                    value: key.value,
+                                    tag: key.tag.clone().ok_or_else(|| {
+                                        animation_error(format!(
+                                            "cel track {} ImageCelName key has no tag",
+                                            source.id
+                                        ))
+                                    })?,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        Vec::new()
+                    };
                 tracks.push(CelTrack {
                     id: source.id,
                     layer_id,
@@ -4955,31 +4955,26 @@ fn animation_track_sources(
         });
     }
     let has_track_chain = database.schema().has_column("Track", "TrackNextIndex");
-    if let Some(first_track_id) = timeline.first_track_id.filter(|_| has_track_chain) {
-        if for_xdts {
-            let mut by_id = BTreeMap::new();
-            for source in sources {
-                if by_id.insert(source.id, source).is_some() {
-                    return Err(animation_error("timeline contains duplicate track IDs"));
-                }
-            }
-            sources = Vec::new();
-            let mut current = Some(first_track_id);
-            while let Some(id) = current {
-                let source = by_id.remove(&id).ok_or_else(|| {
-                    animation_error(format!("missing or repeated selected timeline track {id}"))
-                })?;
-                current = source.next_track_id;
-                sources.push(source);
+    if has_track_chain && database.schema().has_column("TimeLine", "FirstTrack") {
+        // A bank can contain several timelines with independent track chains.
+        // Only the selected timeline's chain belongs to this animation.
+        if let Some(first_track_id) = timeline.first_track_id {
+            let selected = track_chain_ids(&sources, first_track_id)?;
+            sources.retain(|source| selected.contains_key(&source.id));
+            if for_xdts {
+                sources.sort_by_key(|source| selected[&source.id]);
             }
         } else {
-            validate_track_chain(&sources, first_track_id)?;
+            sources.clear();
         }
     }
     Ok(sources)
 }
 
-fn validate_track_chain(sources: &[AnimationTrackSource], first_track_id: i64) -> Result<()> {
+fn track_chain_ids(
+    sources: &[AnimationTrackSource],
+    first_track_id: i64,
+) -> Result<BTreeMap<i64, usize>> {
     let by_id = sources
         .iter()
         .map(|source| (source.id, source.next_track_id))
@@ -4990,7 +4985,7 @@ fn validate_track_chain(sources: &[AnimationTrackSource], first_track_id: i64) -
     let mut current = Some(first_track_id);
     let mut visited = BTreeMap::new();
     while let Some(id) = current {
-        if visited.insert(id, ()).is_some() {
+        if visited.insert(id, visited.len()).is_some() {
             return Err(animation_error(format!(
                 "timeline track chain is cyclic at track {id}"
             )));
@@ -4999,12 +4994,7 @@ fn validate_track_chain(sources: &[AnimationTrackSource], first_track_id: i64) -
             .get(&id)
             .ok_or_else(|| animation_error(format!("timeline track {id} is missing")))?;
     }
-    if visited.len() != sources.len() {
-        return Err(animation_error(
-            "timeline track chain contains unreachable tracks",
-        ));
-    }
-    Ok(())
+    Ok(visited)
 }
 
 fn nonzero_track_id(value: Option<i64>) -> Option<i64> {
@@ -5060,7 +5050,7 @@ fn normalize_uuid(bytes: &[u8]) -> Result<[u8; 16]> {
         )));
     }
     let mut uuid = [0_u8; 16];
-    for (index, pair) in hex.chunks_exact(2).enumerate() {
+    for (index, pair) in hex.as_chunks::<2>().0.iter().enumerate() {
         uuid[index] = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
     }
     Ok(uuid)
@@ -5369,7 +5359,9 @@ fn read_utf16be_value(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result<
         .filter(|_| end <= limit)
         .ok_or_else(|| animation_error("truncated UTF-16BE TrackValueMap string"))?;
     let units = encoded
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]));
     let value = char::decode_utf16(units)
         .collect::<std::result::Result<String, _>>()
@@ -6518,7 +6510,7 @@ mod tests {
             &100.0_f64.to_bits().to_be_bytes(),
         );
 
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE TimeLine (
@@ -6699,6 +6691,101 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn reads_image_cel_tracks_without_selection_curves() {
+        let mut empty_mixer = Vec::from(b"cmt 0100binc".as_slice());
+        empty_mixer.extend_from_slice(&[0; 8]);
+        for (mixer, has_position_curve) in [(empty_mixer, false), (axis_binc(), true)] {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&mixer).unwrap();
+            let compressed = encoder.finish().unwrap();
+            let mut body = (compressed.len() as u32).to_le_bytes().to_vec();
+            body.extend_from_slice(&compressed);
+            let (bytes, offset) = sample(&body);
+            let database = animation_database(offset);
+            database
+                .connection()
+                .execute_batch("UPDATE Track SET TrackActionMixer2 = NULL, TrackValueMap = NULL")
+                .unwrap();
+            let mut clip = ClipFile::open(Cursor::new(bytes)).unwrap();
+            for has_saved_value in [false, true] {
+                if has_saved_value {
+                    database
+                        .connection()
+                        .execute(
+                            "UPDATE Track SET TrackValueMap = ?1",
+                            params![track_value_map()],
+                        )
+                        .unwrap();
+                }
+                let animation = clip
+                    .read_animation(&database, Limits::default())
+                    .unwrap()
+                    .unwrap();
+                let cel = animation.track_for_layer(5).unwrap();
+                assert!(cel.keyframes().is_empty());
+                assert_eq!(cel.cel_at_frame(0.0, 24.0), None);
+                assert_eq!(cel.cel_at_frame(24.0, 24.0), None);
+                let track = &animation.animation_tracks()[0];
+                assert!(track.kind().is_image_cel());
+                assert_eq!(track.layer_id(), Some(5));
+                if has_position_curve {
+                    assert_eq!(track.curves().len(), 1);
+                    assert_eq!(track.curves()[0].kind(), "ImagePosition");
+                    assert_eq!(track.curves()[0].axis(), Some("X"));
+                    assert_eq!(track.curves()[0].keyframes()[0].value(), 447.0);
+                } else {
+                    assert!(track.curves().is_empty());
+                }
+                assert_eq!(track.value_map_present(), has_saved_value);
+                if has_saved_value {
+                    assert_eq!(
+                        track.values()[0].value(),
+                        &AnimationTrackValue::IndexedText {
+                            text: "A".to_owned(),
+                            numeric_value: 0,
+                        }
+                    );
+                } else {
+                    assert!(track.values().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_image_cel_track_does_not_hide_other_cel_selections() {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&binc()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut body = (compressed.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&compressed);
+        let (bytes, offset) = sample(&body);
+        let database = animation_database(offset);
+        database
+            .connection()
+            .execute_batch(
+                "UPDATE Track SET TrackNextIndex = 2;
+             INSERT INTO Layer VALUES (6, '22222222-2222-2222-2222-222222222222');
+             INSERT INTO Track (MainId, BankId, TrackKind, LayerUuidWithTrack, TrackNextIndex)
+                VALUES (2, 2, 2000, '22222222-2222-2222-2222-222222222222', 0);",
+            )
+            .unwrap();
+        let mut clip = ClipFile::open(Cursor::new(bytes)).unwrap();
+        let animation = clip
+            .read_animation(&database, Limits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(animation.animation_tracks().len(), 2);
+        assert_eq!(animation.tracks().len(), 2);
+        let normal = animation.track_for_layer(5).unwrap();
+        assert_eq!(normal.cel_at_frame(0.0, 24.0), Some("A"));
+        assert_eq!(normal.cel_at_frame(24.0, 24.0), Some("B"));
+        let empty = animation.track_for_layer(6).unwrap();
+        assert!(empty.keyframes().is_empty());
+        assert_eq!(empty.cel_at_frame(0.0, 24.0), None);
     }
 
     #[cfg(feature = "write")]
@@ -7765,17 +7852,88 @@ mod tests {
             layer_uuid: None,
         };
         let valid = [source(1, Some(2)), source(2, None)];
-        validate_track_chain(&valid, 1).unwrap();
+        assert_eq!(track_chain_ids(&valid, 1).unwrap().len(), 2);
 
         let cycle = [source(1, Some(2)), source(2, Some(1))];
         assert!(matches!(
-            validate_track_chain(&cycle, 1),
+            track_chain_ids(&cycle, 1),
             Err(Error::InvalidAnimation { .. })
         ));
+        assert_eq!(track_chain_ids(&valid, 2).unwrap().len(), 1);
         assert!(matches!(
-            validate_track_chain(&valid, 2),
+            track_chain_ids(&valid, 3),
             Err(Error::InvalidAnimation { .. })
         ));
+        let duplicate = [source(1, None), source(1, None)];
+        assert!(matches!(
+            track_chain_ids(&duplicate, 1),
+            Err(Error::InvalidAnimation { .. })
+        ));
+    }
+
+    #[test]
+    fn reads_only_the_selected_timeline_track_chain() {
+        let database = animation_database(0);
+        database.connection().execute_batch(
+            "UPDATE Track SET TrackActionMixer = NULL, TrackActionMixer2 = NULL, TrackKind = 1000;
+             UPDATE TimeLine SET NextTimeLine = 3;
+             INSERT INTO TimeLine VALUES (3, 2, 0, 5, 'second', 24, 0, 24, 0);
+             INSERT INTO TimeLine VALUES (4, 2, 0, 0, 'empty', 24, 0, 24, 0);
+             INSERT INTO Track (MainId, BankId, TrackKind, TrackNextIndex)
+                VALUES (5, 2, 1000, 6), (6, 2, 1000, 0);",
+        ).unwrap();
+        let (bytes, _) = sample(b"");
+        let mut clip = ClipFile::open(Cursor::new(bytes)).unwrap();
+        for (timeline_id, expected_ids) in [(1, vec![1]), (3, vec![5, 6]), (4, vec![])] {
+            let animation = clip
+                .read_animation_for_timeline(&database, timeline_id, Limits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                animation
+                    .animation_tracks()
+                    .iter()
+                    .map(AnimationTrack::id)
+                    .collect::<Vec<_>>(),
+                expected_ids
+            );
+        }
+        let timeline = database.timelines(Limits::default()).unwrap().remove(1);
+        assert!(matches!(
+            animation_track_sources(
+                &database,
+                &timeline,
+                Limits::default().with_max_animation_items(2),
+                false,
+            ),
+            Err(Error::LimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_selected_timeline_track_links() {
+        for invalid_sql in [
+            "UPDATE Track SET TrackNextIndex = 1",
+            "UPDATE Track SET TrackNextIndex = 999",
+            "INSERT INTO Track (MainId, BankId, TrackKind, TrackNextIndex) VALUES (1, 2, 1000, 0)",
+            "UPDATE Track SET TrackNextIndex = 5;
+             INSERT INTO Track (MainId, BankId, TrackKind, TrackNextIndex) VALUES (5, 3, 1000, 0)",
+        ] {
+            let database = animation_database(0);
+            database.connection().execute_batch(
+                "UPDATE Track SET TrackActionMixer = NULL, TrackActionMixer2 = NULL, TrackKind = 1000;",
+            ).unwrap();
+            database.connection().execute_batch(invalid_sql).unwrap();
+            let (bytes, _) = sample(b"");
+            let mut clip = ClipFile::open(Cursor::new(bytes)).unwrap();
+            assert!(
+                matches!(
+                    clip.read_animation(&database, Limits::default()),
+                    Err(Error::InvalidAnimation { .. })
+                ),
+                "accepted invalid links: {invalid_sql}"
+            );
+        }
     }
 
     #[test]

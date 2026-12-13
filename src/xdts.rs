@@ -757,10 +757,9 @@ pub(crate) fn mixer_cel_names(strings: &[String]) -> Vec<String> {
         .windows(2)
         .find(|pair| pair[0] == "Tag")
         .map(|pair| pair[1])
+        .filter(|tag| !is_control(tag))
     {
-        if !is_control(tag) {
-            names.push(tag.clone());
-        }
+        names.push(tag.clone());
     }
     if let Some(index) = tokens
         .iter()

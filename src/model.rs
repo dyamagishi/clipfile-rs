@@ -579,12 +579,12 @@ impl Document {
             .iter()
             .map(|canvas| build_tree(canvas, &layers, limits.max_layer_tree_depth()))
             .collect::<Result<Vec<_>>>()?;
-        if let Some(primary) = project.primary_canvas_id {
-            if !canvases.iter().any(|canvas| canvas.id == primary) {
-                return invalid_document(format!(
-                    "ProjectCanvas {primary} does not refer to a Canvas row"
-                ));
-            }
+        if let Some(primary) = project.primary_canvas_id
+            && !canvases.iter().any(|canvas| canvas.id == primary)
+        {
+            return invalid_document(format!(
+                "ProjectCanvas {primary} does not refer to a Canvas row"
+            ));
         }
         Ok(Self {
             project,
@@ -817,13 +817,13 @@ fn build_tree(canvas: &Canvas, layers: &[Layer], depth_limit: u64) -> Result<Lay
             canvas.id, canvas.root_layer_id
         ));
     }
-    if let Some(current) = canvas.current_layer_id {
-        if !by_id.contains_key(&current) {
-            return invalid_document(format!(
-                "Canvas {} current layer {current} is missing",
-                canvas.id
-            ));
-        }
+    if let Some(current) = canvas.current_layer_id
+        && !by_id.contains_key(&current)
+    {
+        return invalid_document(format!(
+            "Canvas {} current layer {current} is missing",
+            canvas.id
+        ));
     }
 
     let mut children = BTreeMap::new();

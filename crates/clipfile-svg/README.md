@@ -10,9 +10,12 @@ clipfile-svg = "0.1"
 
 It maps straight, quadratic Bezier, and cubic Bezier geometry directly to SVG
 paths. A valid one-point stroke becomes a visible `<circle>` using its primary
-color, effective width, and opacity. CLIP splines, per-point width/opacity,
-brush shapes, secondary-color metadata, and frame fills do not have a lossless
-mapping to a plain SVG stroke. The default policy uses documented
+color, effective width, and opacity. Closed balloon paths in the supported
+100-byte frame format render with a solid fill from the stored secondary color.
+The outline uses the stored primary color and brush width where present.
+The fill uses the stroke opacity and approximates the referenced CLIP fill style.
+CLIP splines, per-point width/opacity, and brush shapes also require
+approximations. The default policy uses documented
 approximations and returns an `SvgExportReport` with counts for every kind of
 loss and skip. Individual loss kinds can instead be configured as errors.
 
@@ -69,6 +72,11 @@ The bundled `export_vector_svg` example writes to a same-directory temporary
 file, flushes and syncs it, and only then publishes a new destination. It never
 overwrites an existing output and removes partial temporary output on failure
 when possible.
+
+The example converts centimeter canvases to pixel dimensions using the document
+resolution, so it can display balloon paths in the same coordinate system as
+other vector layers. Its output covers the full canvas. Print cropping and
+spread splitting are handled by the caller.
 
 `clipfile-svg` is versioned independently from the core format crate. Its
 `0.1.x` releases require `clipfile 1.1` or newer within the compatible `1.x`

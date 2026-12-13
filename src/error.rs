@@ -4,6 +4,8 @@ use std::{error, fmt, io};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The caller cancelled an operation.
+    Cancelled,
     /// An underlying I/O operation failed.
     Io(io::Error),
     /// The root `CSFCHUNK` signature was not present.
@@ -152,6 +154,20 @@ pub enum Error {
         /// Human-readable details.
         reason: String,
     },
+    /// A canvas contains state the strict cached-image renderer cannot evaluate.
+    #[cfg(feature = "render")]
+    UnsupportedRender {
+        /// Owning layer, or `None` for document/canvas state.
+        layer_id: Option<i64>,
+        /// Human-readable reason. No substitute image is returned.
+        reason: String,
+    },
+    /// An explicit ICC conversion requests an unqualified or malformed pipeline.
+    #[cfg(feature = "render")]
+    UnsupportedColorTransform {
+        /// Human-readable reason. No substitute transform is applied.
+        reason: String,
+    },
     /// Animation metadata or mixer data is structurally inconsistent.
     #[cfg(feature = "animation")]
     InvalidAnimation {
@@ -175,6 +191,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => formatter.write_str("operation cancelled"),
             Self::Io(error) => write!(formatter, "I/O error: {error}"),
             Self::InvalidMagic(magic) => {
                 write!(formatter, "invalid CLIP magic: {magic:?}")
@@ -265,6 +282,17 @@ impl fmt::Display for Error {
             #[cfg(any(feature = "raster", feature = "write"))]
             Self::UnsupportedRaster { reason } => {
                 write!(formatter, "unsupported raster layout: {reason}")
+            }
+            #[cfg(feature = "render")]
+            Self::UnsupportedRender { layer_id, reason } => {
+                write!(
+                    formatter,
+                    "unsupported canvas rendering state at layer {layer_id:?}: {reason}"
+                )
+            }
+            #[cfg(feature = "render")]
+            Self::UnsupportedColorTransform { reason } => {
+                write!(formatter, "unsupported color transform: {reason}")
             }
             #[cfg(feature = "animation")]
             Self::InvalidAnimation { reason } => {

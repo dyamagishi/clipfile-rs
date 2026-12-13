@@ -11,6 +11,8 @@
 - `RulerLayerData` / `Ruler`: ベクター定規参照、9種の特殊定規、曲線点・透視消失点chain
 - `TextLayerData` / `TextObjectData`: UTF-8本文、所有レイヤー、形式値、オブジェクト別の不透明な属性
 - `CorrectionLayerData` / `Correction`: 補正レイヤーの形式値、9種の型付きparameter、元の属性payload
+- `LayerColorEffect` / `LayerEffects` / `LayerEffectSection` / `LayerEdgeEffect` / `LayerWaterEdgeEffect` / `LayerToneEffect` / `LayerTextureEffect`: main/sub色word、version付き効果payload、名前付きsection、フチ・水彩境界parameter、トーンの保存解像度・線数・色参照・網点・角度word、質感合成の強さ・参照word。値の読み取りと描画対応は別に判定する。
+- `CanvasColorSettings` / `ColorProfileData` / `ProofRenderingIntent`: legacy・現行profileの区別、元ICC byte、raw intent/library、CSPの正規intent値1〜4の型付き解釈、未解釈の色補正payload。ICC headerのintent番号とは区別する。
 - `Animation` / `Timeline` / `AnimationTrack` / `AnimationCurve` / `AnimationTrackValueEntry` / `CelTrack`: 再生範囲、fps、raw track kind、レイヤー対応、汎用FCurve、現在値、セル選択キー
 - `Camera2DLayerData` / `Camera2DTransform` / `Camera2DTrackValues`: 2Dカメラfolder、現在transform snapshot、軸付きcurveと保存位置のtrack値
 - `TimeLapse` / `TimeLapseManager` / `TimeLapseRecord` / `TimeLapseBlob` / `TimeLapseFrame`: canvasごとの記録、連続BLOB、内部WebP frame索引

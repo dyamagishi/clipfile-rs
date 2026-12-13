@@ -419,7 +419,7 @@ fn looks_like_block_data(prefix: &[u8]) -> bool {
 }
 
 fn is_zlib_header(prefix: [u8; 2]) -> bool {
-    prefix[0] & 0x0f == 8 && u16::from_be_bytes(prefix) % 31 == 0
+    prefix[0] & 0x0f == 8 && u16::from_be_bytes(prefix).is_multiple_of(31)
 }
 
 fn parse_block_data<R: Read + Seek>(
@@ -970,7 +970,7 @@ pub(crate) fn rebuild_block_data_body_batch(
 }
 
 #[cfg(feature = "write")]
-fn csp_block_checksum(compressed: &[u8]) -> Result<u32> {
+pub(crate) fn csp_block_checksum(compressed: &[u8]) -> Result<u32> {
     const MOD_ADLER: u32 = 65_521;
 
     let compressed_size = u32::try_from(compressed.len()).map_err(|_| Error::InvalidWrite {
