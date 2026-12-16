@@ -17,7 +17,7 @@ fn named(bytes: &[u8], offset: usize, name: &str) -> bool {
             .all(|(pair, expected)| *pair == [0, expected])
 }
 
-fn solid_layout(bytes: &[u8]) -> bool {
+fn solid_layout(bytes: &[u8], circle: bool) -> bool {
     if bytes.len() != 300
         || word(bytes, 0) != 300
         || word(bytes, 4) != 2
@@ -68,15 +68,31 @@ fn solid_layout(bytes: &[u8]) -> bool {
     {
         return false;
     }
-    // Retained geometry of this finite native solid-fill layout. Other
-    // gradient/fill layouts must acquire their own interpretation.
-    [100.0_f64, 100.0, 90.0, 128.0, 0.0, 128.0, 32.0]
-        .into_iter()
-        .enumerate()
-        .all(|(i, value)| bytes[170 + i * 8..178 + i * 8] == value.to_be_bytes())
+    let geometry: [f64; 7] = std::array::from_fn(|i| {
+        f64::from_be_bytes(bytes[170 + i * 8..178 + i * 8].try_into().unwrap())
+    });
+    if !circle {
+        return geometry == [100., 100., 90., 128., 0., 128., 32.];
+    }
+    // A solid fill retains an inactive vertical gradient spanning the
+    // selection bounds. Its position is not the origin of the dot screen.
+    let [sx, sy, angle, x0, y0, x1, y1] = geometry;
+    sx == 100.
+        && sy == 100.
+        && angle == 0.
+        && x0 == x1
+        && x0.is_finite()
+        && y0.is_finite()
+        && y1.is_finite()
+        && y1 > y0
 }
 
-pub(super) fn calibrated(database: &Database, layer: &Layer) -> Result<bool> {
+pub(super) fn calibrated(
+    database: &Database,
+    layer: &Layer,
+    circle_dpi: Option<f64>,
+) -> Result<bool> {
+    let circle = circle_dpi.is_some();
     if layer.kind().raw() != 2
         || layer.is_folder()
         || layer.folder_flags() != 0
@@ -84,7 +100,7 @@ pub(super) fn calibrated(database: &Database, layer: &Layer) -> Result<bool> {
         || layer.opacity() != 256
         || layer.blend_mode().raw() != 0
         || !matches!(layer.visibility_flags(), 2 | 3)
-        || layer.masking_flags() != 1
+        || !(layer.masking_flags() == 1 || circle && layer.masking_flags() == 0)
     {
         return Ok(false);
     }
@@ -130,5 +146,18 @@ pub(super) fn calibrated(database: &Database, layer: &Layer) -> Result<bool> {
         [layer.canvas_id()],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    Ok(dimensions == (256.0, 32.0, 72.0) && bytes.as_deref().is_some_and(solid_layout))
+    let dimensions_ok = if circle {
+        circle_dpi == Some(dimensions.2)
+            && database
+                .layer_mask_raster_source(layer.id())?
+                .is_some_and(|mask| {
+                    matches!(
+                        (layer.masking_flags(), mask.attributes().default_fill()),
+                        (0, 0) | (1, 1)
+                    )
+                })
+    } else {
+        dimensions == (256., 32., 72.)
+    };
+    Ok(dimensions_ok && bytes.as_deref().is_some_and(|b| solid_layout(b, circle)))
 }

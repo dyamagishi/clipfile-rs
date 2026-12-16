@@ -2,6 +2,47 @@
 mod tests {
     use super::*;
 
+    #[test]
+    fn ruby_uses_utf16_parent_range_and_reserves_the_outer_margin() {
+        let mut data = Vec::new();
+        for value in [1u32, 2, 1, 20] {
+            data.extend(value.to_le_bytes());
+        }
+        for value in [
+            13u16,
+            50,
+            0,
+            0,
+            0,
+            2,
+            1,
+            'あ' as u16,
+            'い' as u16,
+            'F' as u16,
+        ] {
+            data.extend(value.to_le_bytes());
+        }
+        let mut bounds = [0., 0., 280., 200.];
+        let runs = vertical_ruby(&data, "𠮷字\r\n次", &mut bounds, 100., &[(0, 12, 30.)]);
+        assert_eq!(bounds[2], 230.);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].reading, "あい");
+        assert_eq!(runs[0].font, "F");
+        assert_eq!(runs[0].bounds, [230., 100., 280., 200.]);
+        data[4..8].copy_from_slice(&0u32.to_le_bytes());
+        data[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let mut wide = [0., 0., 150., 200.];
+        let distributed = vertical_ruby(&data, "𠮷字", &mut wide, 100., &[]);
+        assert_eq!(distributed[0].bounds, [100., 0., 150., 200.]);
+        assert_eq!(distributed[0].size, 50.);
+        data[20..22].copy_from_slice(&(-40_i16).to_le_bytes());
+        let mut shifted = [0., 20., 150., 220.];
+        let run = vertical_ruby(&data, "𠮷字", &mut shifted, 100., &[]);
+        assert_eq!(run[0].bounds, [100., 18., 150., 218.]);
+        data.pop();
+        assert!(vertical_ruby(&data, "𠮷字", &mut bounds, 100., &[]).is_empty());
+    }
+
     fn attributes(direction: u32) -> Vec<u8> {
         let mut bounds = Vec::new();
         for edge in [100_i32, 200, 500, 700] {
@@ -33,6 +74,19 @@ mod tests {
         assert_eq!(style.font_size, 100.0);
         assert!(style.vertical);
         assert_eq!(style.color, [0, 0, 0]);
+    }
+
+    #[test]
+    fn decodes_style_buttons_independently_of_direction_and_smoothing() {
+        let mut bytes = attributes(19);
+        let style = decode_style(&bytes, "太字", 600., (0, 0)).unwrap();
+        assert!(style.vertical && style.anti_alias);
+        assert_eq!(style.style_flags & 3, 3);
+        for word in [48u32, 4, 2] {
+            bytes.extend(word.to_le_bytes());
+        }
+        let style = decode_style(&bytes, "太字", 600., (0, 0)).unwrap();
+        assert!(!style.anti_alias);
     }
 
     #[test]
@@ -117,6 +171,29 @@ mod tests {
         let rendered = clip
             .render_canvas_from_database(&database, 2, crate::RenderOptions::default())
             .unwrap();
+        let control = crate::RenderState {
+            omit_text: true,
+            allow_caches: false,
+            ..Default::default()
+        };
+        let empty = clip
+            .render_with_database_and_fonts(
+                &database,
+                2,
+                crate::RenderOptions::default(),
+                None,
+                Some(&control),
+            )
+            .unwrap();
+        assert!(
+            empty
+                .image
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 0)
+        );
         let mut png = Cursor::new(Vec::new());
         rendered
             .image
@@ -130,6 +207,152 @@ mod tests {
         }
     }
 
+    fn parameter(bytes: &mut Vec<u8>, tag: u32, value: &[u8]) {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend((value.len() as u32).to_le_bytes());
+        bytes.extend(value);
+    }
+
+    #[test]
+    fn balloon_cache_wins_without_fonts_and_keeps_its_padded_origin() {
+        // The local quad starts 1.5 px right and 0.5 px down. Round padding
+        // up for the bitmap dimensions, but never subtract it from the anchor.
+        let mut bytes = Vec::new();
+        parameter(
+            &mut bytes,
+            42,
+            &[-2i32, -1, 1, 1].map(i32::to_le_bytes).concat(),
+        );
+        parameter(&mut bytes, 50, &7u32.to_le_bytes());
+        parameter(
+            &mut bytes,
+            64,
+            &[150i32, 50, 450, 50, 450, 250, 150, 250]
+                .map(i32::to_le_bytes)
+                .concat(),
+        );
+        let mut canvas = Pixmap::new(12, 12).unwrap();
+        let mut working = WorkingSet {
+            limit: 4096,
+            ..Default::default()
+        };
+        let stats = TextRenderer::new(600.)
+            .draw_objects(
+                &mut canvas,
+                std::iter::once(("あ", bytes.as_slice())),
+                true,
+                (6, 5),
+                &mut working,
+                |cache, _| {
+                    assert_eq!(cache.offscreen_id, 7);
+                    assert_eq!(cache.dimensions, (5, 3));
+                    Ok(Some(
+                        crate::RasterImage::from_pixels(
+                            5,
+                            3,
+                            crate::PixelFormat::Rgba8,
+                            [0, 0, 0, 255].repeat(15),
+                        )
+                        .unwrap(),
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!((stats.drawn, stats.cached, stats.skipped), (1, 1, 0));
+        // No font metadata was supplied. With caches disabled the same
+        // reference must never be read, even when its placement is valid.
+        working.source_only = true;
+        let uncached = TextRenderer::new(600.)
+            .draw_objects(
+                &mut canvas,
+                std::iter::once(("あ", bytes.as_slice())),
+                true,
+                (6, 5),
+                &mut working,
+                |_, _| panic!("source-only mode consulted a glyph cache"),
+            )
+            .unwrap();
+        assert_eq!((uncached.cached, uncached.skipped), (0, 1));
+        assert!(working.fonts.is_none());
+        for y in 0..12 {
+            for x in 0..12 {
+                let inside = (4..9).contains(&x) && (4..7).contains(&y);
+                assert_eq!(
+                    canvas.pixel(x, y).unwrap().alpha(),
+                    if inside { 255 } else { 0 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_balloon_cache_uses_named_face_and_preserves_reading_order() {
+        // The test font maps あ to a square and い to a triangle.
+        let mut fonts = crate::FontDatabase::new();
+        fonts.load_font_data(include_bytes!("../../tests/fixtures/dialogue/shapes.ttf").to_vec());
+        for (vertical, name) in [(true, "Clip Test"), (false, "Clip Test Regular")] {
+            for dangling in [false, true] {
+                let mut bytes = Vec::new();
+                parameter(&mut bytes, 31, name.as_bytes());
+                parameter(&mut bytes, 32, &1200u32.to_le_bytes());
+                parameter(
+                    &mut bytes,
+                    33,
+                    &(if vertical { 16u32 } else { 0 }).to_le_bytes(),
+                );
+                parameter(&mut bytes, 34, &[0; 12]);
+                // At 600 dpi, two full-width 12 pt glyphs occupy 200 px.
+                let bounds = if vertical {
+                    [-50i32, -100, 50, 100]
+                } else {
+                    [-100, -50, 100, 50]
+                };
+                parameter(&mut bytes, 42, &bounds.map(i32::to_le_bytes).concat());
+                if dangling {
+                    parameter(&mut bytes, 50, &7u32.to_le_bytes());
+                }
+                for (text, square_first) in [("あい", true), ("いあ", false)] {
+                    let mut canvas = Pixmap::new(240, 240).unwrap();
+                    let mut working = WorkingSet {
+                        fonts: Some(fonts.clone()),
+                        limit: 1 << 20,
+                        ..Default::default()
+                    };
+                    let mut requested = false;
+                    let stats = TextRenderer::new(600.)
+                        .draw_objects(
+                            &mut canvas,
+                            std::iter::once((text, bytes.as_slice())),
+                            true,
+                            (120, 120),
+                            &mut working,
+                            |cache, _| {
+                                assert_eq!(cache.offscreen_id, 7);
+                                requested = true;
+                                Ok(None)
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(requested, dangling);
+                    assert_eq!((stats.drawn, stats.cached, stats.missing_glyphs), (1, 0, 0));
+                    assert!(!stats.substituted_font);
+                    let mut ink = [0u64; 2];
+                    for (i, pixel) in canvas.pixels().iter().enumerate() {
+                        if pixel.alpha() == 0 {
+                            continue;
+                        }
+                        let (x, y) = (i % 240, i / 240);
+                        let (along, across) = if vertical { (y, x) } else { (x, y) };
+                        assert!((70..170).contains(&across));
+                        ink[usize::from(along >= 120)] += u64::from(pixel.alpha());
+                    }
+                    assert!(ink[0] > 0 && ink[1] > 0);
+                    assert_eq!(ink[0] > ink[1], square_first, "{text} {vertical} {ink:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn reads_percent_line_spacing_and_converts_utf16_style_runs() {
         let mut spacing = [0; 34];
@@ -138,6 +361,11 @@ mod tests {
         spacing[16..18].copy_from_slice(&1_u16.to_le_bytes());
         spacing[26..34].copy_from_slice(&130.0_f64.to_le_bytes());
         spacing[8..12].copy_from_slice(&3_u32.to_le_bytes());
+        assert!(matches!(
+            &read_line_spacing_runs(&spacing, "ab", 100.0)[..],
+            [(0, 2, gap)] if (*gap - 30.0).abs() < 0.01
+        ));
+        assert!(read_line_spacing_runs(&spacing, "", 100.0).is_empty());
         let spacing = read_line_spacing_runs(&spacing, "あいう", 100.0);
         assert!(matches!(&spacing[..], [(0, 9, gap)] if (*gap - 30.0).abs() < 0.01));
 
@@ -152,6 +380,44 @@ mod tests {
     }
 
     #[test]
+    fn mixed_style_and_decoration_offsets_count_utf16_units() {
+        let mut bytes = attributes(2);
+        let mut styles = 2u32.to_le_bytes().to_vec();
+        let mut marks = 2u32.to_le_bytes().to_vec();
+        for (start, count, flags) in [(0u32, 2u32, 2u8), (2, 1, 0)] {
+            let mut record = [0u8; 30];
+            record[..4].copy_from_slice(&start.to_le_bytes());
+            record[4..8].copy_from_slice(&count.to_le_bytes());
+            record[8..12].copy_from_slice(&26u32.to_le_bytes());
+            record[12] = flags;
+            if start == 2 {
+                record[8..12].copy_from_slice(&28u32.to_le_bytes());
+                record[28] = 1;
+                styles.extend(record);
+                styles.extend(('明' as u16).to_le_bytes());
+            } else {
+                styles.extend(record);
+            }
+            record[8..12].copy_from_slice(&2u32.to_le_bytes());
+            record[12] = u8::from(start == 2);
+            marks.extend(&record[..14]);
+        }
+        let mut names = vec![1, 0, 3, 0];
+        names.extend("明".as_bytes());
+        names.extend([2, 0, b'P', b'S']);
+        for (id, data) in [(11u32, styles), (16, marks), (57, names)] {
+            bytes.extend(id.to_le_bytes());
+            bytes.extend((data.len() as u32).to_le_bytes());
+            bytes.extend(data);
+        }
+        let style = decode_style(&bytes, "𠮷あ", 600., (0, 0)).unwrap();
+        assert_eq!(style.font_runs, [(4, 7, "PS")]);
+        assert_eq!(style.style_runs, [(0, 4, 2), (4, 7, 0)]);
+        assert_eq!(style.decoration_runs[0], [(0, 4, false), (4, 7, true)]);
+        assert!(style.decoration_runs[1].is_empty());
+    }
+
+    #[test]
     fn resolves_object_cache_placement_without_font_parameters() {
         let mut bytes = Vec::new();
         let bounds = [-3_i32, 8, 9, 24].map(i32::to_le_bytes).concat();
@@ -160,12 +426,12 @@ mod tests {
             bytes.extend((payload.len() as u32).to_le_bytes());
             bytes.extend(payload);
         }
-        let cache = cached_text_placement(&bytes, (4, -2)).unwrap();
+        let cache = cached_text_placement(&bytes, (4, -2), false).unwrap();
         assert_eq!(cache.offscreen_id, 7);
         assert_eq!(cache.origin, (1, 6));
         assert_eq!(cache.dimensions, (12, 16));
         bytes.extend_from_within(bytes.len() - 12..);
-        assert!(cached_text_placement(&bytes, (0, 0)).is_none());
+        assert!(cached_text_placement(&bytes, (0, 0), false).is_none());
     }
 
     #[test]
@@ -184,7 +450,7 @@ mod tests {
             bytes.extend((payload.len() as u32).to_le_bytes());
             bytes.extend(payload);
         }
-        let cache = cached_text_placement(&bytes, (0, 0)).unwrap();
+        let cache = cached_text_placement(&bytes, (0, 0), false).unwrap();
         assert_eq!(cache.origin, (10, 10));
         assert_eq!(cache.dimensions, (16, 8));
     }
@@ -213,13 +479,12 @@ mod tests {
             bytes.extend((payload.len() as u32).to_le_bytes());
             bytes.extend(payload);
         }
-        let cache = cached_text_placement(&bytes, (0, 0)).unwrap();
+        let cache = cached_text_placement(&bytes, (0, 0), false).unwrap();
         assert_eq!(cache.origin, (95, 210));
         assert_eq!(cache.dimensions, (30, 20));
     }
 }
 use std::{
-    cell::OnceCell,
     io::{Read, Seek},
     str,
 };
@@ -232,7 +497,6 @@ use crate::{ClipFile, Database, Error, Result, TextLayerData};
 
 pub(super) struct TextRenderer {
     dpi: f64,
-    fonts: OnceCell<fontdb::Database>,
 }
 
 #[derive(Default)]
@@ -246,10 +510,7 @@ pub(super) struct TextStats {
 
 impl TextRenderer {
     pub(super) fn new(dpi: f64) -> Self {
-        Self {
-            dpi,
-            fonts: OnceCell::new(),
-        }
+        Self { dpi }
     }
 
     pub(super) fn draw_layer<R: Read + Seek>(
@@ -261,20 +522,42 @@ impl TextRenderer {
         offset: (i64, i64),
         working: &mut WorkingSet,
     ) -> Result<TextStats> {
-        let mut stats = TextStats::default();
-        for object in layer
-            .objects()
-            .iter()
-            .filter(|object| !object.text().trim().is_empty())
-        {
-            if let Some(cache) = cached_text_placement(object.attributes(), offset) {
-                match clip.decode_text_object_cache(
+        self.draw_objects(
+            pixmap,
+            layer
+                .objects()
+                .iter()
+                .map(|obj| (obj.text(), obj.attributes())),
+            layer.text_layer_type() == 1,
+            offset,
+            working,
+            |cache, limit| {
+                clip.decode_text_object_cache(
                     database,
                     layer.layer_id(),
                     cache.offscreen_id,
                     cache.dimensions,
-                    working.limit - working.current,
-                ) {
+                    limit,
+                )
+            },
+        )
+    }
+
+    fn draw_objects<'a>(
+        &self,
+        pixmap: &mut Pixmap,
+        objects: impl Iterator<Item = (&'a str, &'a [u8])>,
+        balloon: bool,
+        offset: (i64, i64),
+        working: &mut WorkingSet,
+        mut load_cache: impl FnMut(&TextCachePlacement, u64) -> Result<Option<crate::RasterImage>>,
+    ) -> Result<TextStats> {
+        let mut stats = TextStats::default();
+        for (text, attributes) in objects.filter(|(text, _)| !text.trim().is_empty()) {
+            if !working.source_only
+                && let Some(cache) = cached_text_placement(attributes, offset, balloon)
+            {
+                match load_cache(&cache, working.limit - working.current) {
                     Ok(Some(image)) => {
                         draw_saved_text(pixmap, image, cache.origin, working)?;
                         stats.drawn += 1;
@@ -286,29 +569,68 @@ impl TextRenderer {
                     Err(error) => return Err(error),
                 }
             }
-            let Some(style) = decode_style(object.attributes(), object.text(), self.dpi, offset)
-            else {
+            let Some(style) = decode_style(attributes, text, self.dpi, offset) else {
                 stats.skipped += 1;
                 continue;
             };
-            let fonts = self.fonts.get_or_init(|| {
+            let fonts = working.fonts.get_or_insert_with(|| {
                 let mut fonts = fontdb::Database::new();
                 fonts.load_system_fonts();
                 fonts
             });
             let layout = TextGlyphLayout {
-                text: object.text(),
+                outer_ruby: false,
+                ruby_pitch: None,
+                balloon,
+                text,
                 font: style.font,
                 postscript: style.postscript,
                 bounds: style.bounds,
                 font_size: style.font_size,
                 vertical: style.vertical,
+                style_flags: style.style_flags,
+                font_runs: &style.font_runs,
+                style_runs: &style.style_runs,
+                decoration_runs: &style.decoration_runs,
+                anti_alias: style.anti_alias,
                 color: style.color,
                 opacity: 1.0,
-                alignment: style.alignment,
+                // Legacy standalone vertical text uses the column start.
+                alignment: if style.vertical && !balloon {
+                    TextAlignment::Start
+                } else {
+                    style.alignment
+                },
                 line_spacing_runs: &style.line_spacing_runs,
                 size_runs: &style.size_runs,
             };
+            for ruby in &style.ruby {
+                let result = text_glyphs::draw_text(
+                    &mut pixmap.as_mut(),
+                    fonts,
+                    TextGlyphLayout {
+                        outer_ruby: ruby.outer,
+                        ruby_pitch: Some(
+                            (ruby.bounds[3] - ruby.bounds[1]) / ruby.reading.chars().count() as f32,
+                        ),
+                        text: &ruby.reading,
+                        font: &ruby.font,
+                        postscript: Some(&ruby.font),
+                        bounds: ruby.bounds,
+                        font_size: ruby.size,
+                        style_flags: 16,
+                        font_runs: &[],
+                        style_runs: &[],
+                        decoration_runs: &[vec![], vec![]],
+                        line_spacing_runs: &[],
+                        size_runs: &[],
+                        ..layout
+                    },
+                );
+                stats.missing_glyphs += result.missing_glyphs;
+                stats.substituted_font |= result.substituted_font;
+                stats.skipped += usize::from(!result.drawn);
+            }
             let outcome = text_glyphs::draw_text(&mut pixmap.as_mut(), fonts, layout);
             stats.drawn += usize::from(outcome.drawn);
             stats.skipped += usize::from(!outcome.drawn);
@@ -400,7 +722,11 @@ struct TextCachePlacement {
     dimensions: (u32, u32),
 }
 
-fn cached_text_placement(mut bytes: &[u8], offset: (i64, i64)) -> Option<TextCachePlacement> {
+fn cached_text_placement(
+    mut bytes: &[u8],
+    offset: (i64, i64),
+    balloon: bool,
+) -> Option<TextCachePlacement> {
     let (mut id, mut bounds) = (None, None);
     let mut quad = &[][..];
     while !bytes.is_empty() {
@@ -421,11 +747,18 @@ fn cached_text_placement(mut bytes: &[u8], offset: (i64, i64)) -> Option<TextCac
     }
     let ((left, width), (top, height)) = if let Some(padding) = upright_quad_padding(quad) {
         let [pad_left, pad_top] = padding;
-        let left = left.checked_sub(pad_left)?;
-        let top = top.checked_sub(pad_top)?;
-        let width = u32::try_from(right.checked_sub(left)?).ok()?;
-        let height = u32::try_from(bottom.checked_sub(top)?).ok()?;
-        ((left, width), (top, height))
+        let padded_left = left.checked_sub(pad_left)?;
+        let padded_top = top.checked_sub(pad_top)?;
+        let width = u32::try_from(right.checked_sub(padded_left)?).ok()?;
+        let height = u32::try_from(bottom.checked_sub(padded_top)?).ok()?;
+        // Balloon bounds already anchor the padded raster. Ordinary point
+        // text anchors the ink and needs the padding subtracted.
+        let (x, y) = if balloon {
+            (left, top)
+        } else {
+            (padded_left, padded_top)
+        };
+        ((x, width), (y, height))
     } else {
         let [x0, y0, x1, y1, x2, y2, x3, y3] = text_quad(quad)?;
         (
@@ -463,11 +796,125 @@ fn next_parameter<'a>(bytes: &mut &'a [u8]) -> Option<(u32, &'a [u8])> {
     Some((tag, payload))
 }
 
+struct Ruby {
+    outer: bool,
+    reading: String,
+    font: String,
+    size: f32,
+    bounds: [f32; 4],
+}
+
+// Tag 19 uses UTF-16 offsets into the original string, including both
+// units of a CRLF. The reading and font name follow the two unit counts.
+fn vertical_ruby(
+    payload: &[u8],
+    text: &str,
+    bounds: &mut [f32; 4],
+    size: f32,
+    spacing: &[(usize, usize, f32)],
+) -> Vec<Ruby> {
+    let ranges = text_ranges(
+        records(payload, 12).filter_map(|r| {
+            let (start, end) = run_bounds(r)?;
+            let word = |at: usize| Some(u16::from_le_bytes(r.get(at..at + 2)?.try_into().ok()?));
+            if word(12)? != 13 {
+                return None;
+            }
+            let ratio = word(14)?;
+            if !(1..=100).contains(&ratio) {
+                return None;
+            }
+            let count = usize::from(word(22)?);
+            if count == 0 {
+                return None;
+            }
+            let split = 26 + count * 2;
+            let decode = |bytes: &[u8]| {
+                char::decode_utf16(
+                    bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes),
+                )
+                .collect::<std::result::Result<String, _>>()
+                .ok()
+            };
+            let reading = decode(r.get(26..split)?)?;
+            let font = decode(r.get(split..split + 2 * usize::from(word(24)?))?)?;
+            let em = (size * f32::from(ratio) / 100.).round().max(1.);
+            // Signed adjustments in thousandths of the reading em.
+            // The first is along the line, the second across columns.
+            let shift = em * f32::from(word(16)? as i16) / 1000.;
+            let gap = em * f32::from(word(18)? as i16) / 1000.;
+            Some((start, end, (reading, font, em, shift, gap)))
+        }),
+        text,
+    );
+    if ranges.is_empty() {
+        return vec![];
+    }
+    let mut width = size.round();
+    let rows = text_glyphs::lines(text)
+        .map(|(offset, row)| {
+            if offset != 0 {
+                width += (size + spacing.first().map_or(0., |s| s.2)).round();
+            }
+            (offset, row, width)
+        })
+        .collect::<Vec<_>>();
+    let mut output = vec![];
+    for (start, end, (reading, font, em, shift, gap)) in ranges {
+        let Some(&(offset, row, x)) = rows.iter().rev().find(|r| r.0 <= start) else {
+            continue;
+        };
+        if end > offset + row.len() {
+            continue;
+        }
+        let natural = reading.chars().count() as f32 * em;
+        let cells = |s: &str| {
+            s.chars()
+                .map(|c| if c == ' ' { 0.25 } else { 1. })
+                .sum::<f32>()
+        };
+        // Short readings distribute over the entire annotated range.
+        // Long ones may overhang both ends without condensing the glyphs.
+        let parent = cells(&text[start..end]);
+        let len = natural.max(parent * size.round());
+        let center = cells(&text[offset..start]) + parent * 0.5;
+        let y = bounds[1] + center * size.round() - len / 2. + shift.round();
+        let outer = offset == 0 && bounds[2] - bounds[0] > width;
+        let left = if outer {
+            bounds[2] - em
+        } else {
+            (bounds[0] + width - x + size.round() + gap).min(bounds[2] - em)
+        };
+        output.push(Ruby {
+            outer,
+            reading,
+            font,
+            size: em,
+            bounds: [left, y, left + em, y + len],
+        });
+    }
+    if output.iter().any(|r| r.outer) {
+        bounds[2] = bounds[2].min(bounds[0] + width);
+    }
+    output
+}
+
 struct TextStyle<'a> {
+    ruby: Vec<Ruby>,
     font: &'a str,
     postscript: Option<&'a str>,
     font_size: f32,
     vertical: bool,
+    style_flags: u32,
+    font_runs: Vec<(usize, usize, &'a str)>,
+    style_runs: Vec<(usize, usize, u32)>,
+    decoration_runs: [Vec<(usize, usize, bool)>; 2],
+    anti_alias: bool,
     color: [u8; 3],
     bounds: [f32; 4],
     alignment: TextAlignment,
@@ -482,10 +929,13 @@ fn decode_style<'a>(
     offset: (i64, i64),
 ) -> Option<TextStyle<'a>> {
     let (mut font, mut size, mut bounds) = (None, None, None);
-    let mut vertical = false;
+    let mut style_flags = 0;
+    let mut anti_alias = true;
     let mut color = [0; 3];
     let mut alignment = TextAlignment::Start;
+    let mut decorations = [&[][..]; 2];
     let mut spacing = &[][..];
+    let mut ruby = &[][..];
     let mut runs = &[][..];
     let mut font_names = &[][..];
     while !bytes.is_empty() {
@@ -494,9 +944,12 @@ fn decode_style<'a>(
             11 => runs = payload,
             12 => alignment = read_alignment(payload),
             13 => spacing = payload,
+            19 => ruby = payload,
+            16 => decorations[0] = payload,
+            20 => decorations[1] = payload,
             31 => font = str::from_utf8(payload).ok(),
             32 => size = u32_at(payload, 0),
-            33 => vertical = u32_at(payload, 0)? & 16 != 0,
+            33 => style_flags = u32_at(payload, 0)?,
             34 => {
                 color = [
                     u32_at(payload, 0)?,
@@ -506,12 +959,13 @@ fn decode_style<'a>(
                 .map(|value| (value >> 24) as u8)
             }
             42 => bounds = Some(text_bounds(payload, offset)?.map(|coordinate| coordinate as f32)),
+            48 => anti_alias = u32_at(payload, 0)? != 2,
             57 => font_names = payload,
             64 if upright_quad_padding(payload).is_none() => return None,
             _ => {}
         }
     }
-    let bounds = bounds?;
+    let mut bounds = bounds?;
     if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
         return None;
     }
@@ -520,42 +974,85 @@ fn decode_style<'a>(
         return None;
     }
     let font = font?;
+    let names = postscript_names(font_names);
+    let line_spacing_runs = read_line_spacing_runs(spacing, text, font_size);
+    let mut ruby = if style_flags & 16 != 0 {
+        vertical_ruby(ruby, text, &mut bounds, font_size, &line_spacing_runs)
+    } else {
+        vec![]
+    };
+    for run in &mut ruby {
+        if let Some(ps) = names.get(run.font.as_str()) {
+            run.font = ps.to_string();
+        }
+    }
     Some(TextStyle {
+        ruby,
         font,
-        postscript: postscript_name(font_names, font),
+        postscript: names.get(font).copied(),
+        font_runs: text_ranges(
+            records(runs, 4).filter_map(|record| {
+                let (start, end) = run_bounds(record)?;
+                let name = run_font_name(record)?;
+                Some((start, end, *names.get(name.as_str())?))
+            }),
+            text,
+        ),
         font_size,
-        vertical,
+        vertical: style_flags & 16 != 0,
+        style_flags,
+        anti_alias,
         color,
         bounds,
-        // In the observed legacy vertical records, paragraph alignment does not
-        // shift short columns along the reading axis.
-        alignment: if vertical {
-            TextAlignment::Start
-        } else {
-            alignment
-        },
-        line_spacing_runs: read_line_spacing_runs(spacing, text, font_size),
+        alignment,
+        line_spacing_runs,
         size_runs: read_size_runs(runs, text, font_size),
+        style_runs: read_style_runs(runs, text),
+        decoration_runs: decorations.map(|data| {
+            text_ranges(
+                records(data, 12).filter_map(|r| {
+                    let (start, end) = run_bounds(r)?;
+                    Some((start, end, *r.get(12)? != 0))
+                }),
+                text,
+            )
+        }),
     })
 }
 
-fn postscript_name<'a>(bytes: &'a [u8], font: &str) -> Option<&'a str> {
-    let count = u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?);
-    let mut names = bytes.get(2..)?;
+// Tag 11 uses UTF-16 display names. Tag 57 pairs their UTF-8 equivalents
+// with the PostScript names used for matching installed faces.
+fn run_font_name(record: &[u8]) -> Option<String> {
+    let n = usize::from(u16::from_le_bytes(record.get(28..30)?.try_into().ok()?));
+    if n == 0 {
+        return None;
+    }
+    let units = record
+        .get(30..30 + 2 * n)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes);
+    char::decode_utf16(units)
+        .collect::<std::result::Result<String, _>>()
+        .ok()
+}
+
+fn postscript_names(bytes: &[u8]) -> std::collections::HashMap<&str, &str> {
+    let Some((count, mut names)) = bytes.split_first_chunk::<2>() else {
+        return Default::default();
+    };
     let mut next_name = || {
         let len = u16::from_le_bytes(names.get(..2)?.try_into().ok()?);
         let (name, rest) = names.get(2..)?.split_at_checked(usize::from(len))?;
         names = rest;
         str::from_utf8(name).ok()
     };
-    for _ in 0..count {
-        let display = next_name()?;
-        let postscript = next_name()?;
-        if display == font && !postscript.is_empty() {
-            return Some(postscript);
-        }
-    }
-    None
+    (0..u16::from_le_bytes(*count))
+        .map_while(|_| Some((next_name()?, next_name()?)))
+        .filter(|(_, ps)| !ps.is_empty())
+        .collect()
 }
 
 fn upright_quad_padding(bytes: &[u8]) -> Option<[i64; 2]> {
@@ -594,16 +1091,34 @@ fn read_alignment(payload: &[u8]) -> TextAlignment {
 }
 
 fn read_line_spacing_runs(payload: &[u8], text: &str, font_size: f32) -> Vec<(usize, usize, f32)> {
+    // A paragraph may retain its previous range after text is shortened.
+    // Clip its end to the remaining UTF-16 units, preserving valid starts.
+    let units = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
     text_ranges(
         records(payload, 12).filter_map(|record| {
             let (start, end) = run_bounds(record)?;
             let mode = u16::from_le_bytes(record.get(12..14)?.try_into().ok()?);
             let percent = f64_at(record, 22)?;
-            (mode == 1 && (1.0..=1000.0).contains(&percent)).then_some((
+            (start < units && mode == 1 && (1.0..=1000.0).contains(&percent)).then_some((
                 start,
-                end,
+                end.min(units),
                 font_size * (percent as f32 / 100.0 - 1.0),
             ))
+        }),
+        text,
+    )
+}
+
+// The lower two bits of each tag 11 record describe bold and italic
+// independently of the object defaults. Offsets count UTF-16 units.
+fn read_style_runs(payload: &[u8], text: &str) -> Vec<(usize, usize, u32)> {
+    if u32_at(payload, 0).unwrap_or_default() < 2 {
+        return Vec::new();
+    }
+    text_ranges(
+        records(payload, 4).filter_map(|record| {
+            let (start, end) = run_bounds(record)?;
+            Some((start, end, u32::from(record.get(12)? & 3)))
         }),
         text,
     )
@@ -627,10 +1142,10 @@ fn run_bounds(record: &[u8]) -> Option<(u32, u32)> {
     (start < end).then_some((start, end))
 }
 
-fn text_ranges(
-    ranges: impl Iterator<Item = (u32, u32, f32)>,
+fn text_ranges<T>(
+    ranges: impl Iterator<Item = (u32, u32, T)>,
     text: &str,
-) -> Vec<(usize, usize, f32)> {
+) -> Vec<(usize, usize, T)> {
     let mut ranges = ranges.collect::<Vec<_>>();
     ranges.sort_unstable_by_key(|range| range.0);
     if ranges.is_empty() {

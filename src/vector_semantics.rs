@@ -244,7 +244,8 @@ pub(crate) fn decode_stroke_style(
                     Some(radius),
                     Some(fill_style_id),
                     None,
-                    None,
+                    // The legacy frame packs paint flags into the common brush slot.
+                    Some(base_brush_id),
                 )
             }
             (DecodedStrokeKind::Frame, 100) => {
@@ -593,6 +594,7 @@ mod tests {
         assert_eq!(style.fill_style_id, None);
 
         let mut frame = base_header(96);
+        write_u32(&mut frame, BASE_BRUSH_ID_OFFSET, 0x130);
         write_u32(&mut frame, FRAME_BRUSH_ID_OFFSET, 7);
         write_u32(&mut frame, FRAME_FILL_STYLE_ID_OFFSET, 11);
         write_f64(&mut frame, FRAME_RADIUS_OFFSET, 1.5);
@@ -600,7 +602,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(style.kind, DecodedStrokeKind::Frame);
-        assert_eq!(style.base_brush_id, 41);
+        assert_eq!(style.frame_paint_flags, Some(0x130));
+        assert_eq!(style.base_brush_id, 0x130);
         assert_eq!(style.brush_id, 7);
         assert_eq!(style.brush_radius, Some(1.5));
         assert_eq!(style.fill_style_id, Some(11));

@@ -421,6 +421,11 @@ impl VectorStrokeStyle {
         self.fill_style_id
     }
 
+    #[cfg(feature = "render")]
+    pub(crate) const fn frame_paint_flags(self) -> Option<u32> {
+        self.frame_paint_flags
+    }
+
     /// Fill color for the observed fill and fill-with-outline frame styles.
     ///
     /// The referenced fill-style row can contain additional paint settings.

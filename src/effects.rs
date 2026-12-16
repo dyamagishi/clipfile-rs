@@ -102,13 +102,16 @@ impl LayerColorEffect {
             + 586_611 * u32::from(rgb[1])
             + 114_478 * u32::from(rgb[2]))
             / 1_000_000;
+        // Quantize the interpolation weight before mixing. Direct division
+        // by 255 changes near-halfway results for some endpoint pairs.
+        let weight = (luminance * 32768 + 127) / 255;
         std::array::from_fn(|channel| {
             // Native RGB8 decodes the endpoint high bytes before interpolation.
             // Normalizing the complete words can shift an endpoint by one;
             // coloring two branches before Multiply compounds that error.
             let from = self.main[channel] >> 24;
             let to = self.sub[channel] >> 24;
-            ((from * (255 - luminance) + to * luminance + 127) / 255) as u8
+            ((from * (32768 - weight) + to * weight + 16384) >> 15) as u8
         })
     }
 }
@@ -117,6 +120,32 @@ impl LayerColorEffect {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn layer_color_rounds_weight_to_q15_before_interpolation() {
+        let effect = LayerColorEffect {
+            enabled_raw: 1,
+            main: [0, 229 << 24, 37 << 24],
+            sub: [229 << 24, 0, 37 << 24],
+        };
+        // 229 * 103 / 255 is just below 92.5. The Q15 weight
+        // moves the product above that midpoint in either direction.
+        assert_eq!(effect.map_rgb([103; 3]), [93, 136, 37]);
+        assert_eq!(effect.map_rgb([152; 3]), [136, 93, 37]);
+        // At this midpoint Q14 would give 44 instead.
+        let narrow = LayerColorEffect {
+            main: [0; 3],
+            sub: [94 << 24; 3],
+            ..effect
+        };
+        assert_eq!(narrow.map_rgb([118; 3]), [43; 3]);
+        for gray in 0..=255_u8 {
+            let [up, down, constant] = effect.map_rgb([gray; 3]);
+            assert_eq!(u16::from(up) + u16::from(down), 229);
+            assert_eq!(constant, 37);
+        }
+    }
 
     #[cfg(feature = "render")]
     #[test]
@@ -206,6 +235,8 @@ pub struct LayerEffects {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayerEdgeEffect {
     width: f64,
+    reflect_opacity: Option<u32>,
+    antialias: Option<u32>,
     color: [u32; 3],
 }
 
@@ -332,6 +363,15 @@ impl LayerToneEffect {
         self.resolution
     }
 
+    /// Maximum pitch for the 45-degree circular threshold table.
+    #[cfg(feature = "render")]
+    pub(crate) const MAX_DIAGONAL_PITCH: f64 = 240.0;
+
+    #[cfg(feature = "render")]
+    pub(crate) fn screen_pitch(self) -> f64 {
+        (self.resolution / self.frequency).max(3.0)
+    }
+
     /// Stored tone frequency, in lines per inch.
     #[must_use]
     pub const fn frequency(self) -> f64 {
@@ -343,6 +383,16 @@ impl LayerToneEffect {
     #[must_use]
     pub const fn color_source_raw(self) -> u32 {
         self.color_source
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn raster_density_screen(self) -> bool {
+        matches!(self.resolution, 72.0 | 600.0)
+            && self.frequency == 60.0
+            && self.shape == 1
+            && self.angle == 45
+            && [[0.0, 0.0], [-7.0, 3.0]].contains(&self.position)
+            && self.color_source <= 1
     }
 
     /// Stored density percentage used by the specified-density selector (two).
@@ -391,10 +441,8 @@ impl LayerToneEffect {
     }
 
     #[cfg(feature = "render")]
-    pub(crate) fn position_index(self) -> Option<usize> {
-        [[0.0, 0.0], [-7.0, 3.0], [7.0, -3.0], [1.0, 1.0]]
-            .iter()
-            .position(|position| *position == self.position)
+    fn has_legacy_position(self) -> bool {
+        [[0.0, 0.0], [-7.0, 3.0], [7.0, -3.0], [1.0, 1.0]].contains(&self.position)
     }
 }
 
@@ -458,6 +506,18 @@ impl LayerEdgeEffect {
         self.width
     }
 
+    /// Stored drawing-opacity reflection selector, if the trailer includes it.
+    #[must_use]
+    pub const fn opacity_reflection_raw(self) -> Option<u32> {
+        self.reflect_opacity
+    }
+
+    /// Stored border antialiasing selector. Inactive when reflection is on.
+    #[must_use]
+    pub const fn antialias_raw(self) -> Option<u32> {
+        self.antialias
+    }
+
     /// Raw RGB words of the edge color.
     #[must_use]
     pub const fn rgb_raw(self) -> [u32; 3] {
@@ -473,6 +533,10 @@ impl LayerEffects {
             || (self.trailing.as_ref() != [1_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()
                 && self.calibrated_texture().is_none()
                 && self.calibrated_fill_tone().is_none()
+                && self.calibrated_tone().is_none()
+                && self.calibrated_line().is_none()
+                && self.calibrated_line_tone().is_none()
+                && self.calibrated_edge_parameters(false).is_none()
                 && self.legacy_simple_edge().is_none()
                 && self.calibrated_material_monochrome().is_none())
         {
@@ -507,7 +571,7 @@ impl LayerEffects {
         &self.sections
     }
 
-    /// Bytes after the last recognized record, preserved without interpretation.
+    /// Original bytes after the last recognized record.
     #[must_use]
     pub fn trailing_attributes(&self) -> &[u8] {
         &self.trailing
@@ -525,7 +589,17 @@ impl LayerEffects {
         if u32::from_be_bytes(p[..4].try_into().unwrap()) != 1 {
             return None;
         }
+        let trailer_word = |start: usize| {
+            if self.trailing.len() != 20 {
+                return None;
+            }
+            self.trailing
+                .get(start..start + 4)
+                .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+        };
         Some(LayerEdgeEffect {
+            reflect_opacity: trailer_word(12),
+            antialias: trailer_word(4),
             width: f64::from_be_bytes(p[4..12].try_into().unwrap()),
             color: std::array::from_fn(|i| {
                 u32::from_be_bytes(p[12 + i * 4..16 + i * 4].try_into().unwrap())
@@ -687,6 +761,30 @@ impl LayerEffects {
     }
 
     #[cfg(feature = "render")]
+    pub(crate) fn default_raster_line(&self) -> bool {
+        self.line_controls(false).is_some_and(|line| {
+            line.black_fill == 1
+                && line.black_threshold == 0xf0f0_f0f0
+                && line.posterization == 0
+                && line.width == 0
+                && line.detection == 15
+                && line.directions == [1; 4]
+        })
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn boundary_line_overlay(&self) -> Option<LayerLineEffect> {
+        if self.edge().is_some()
+            && (self.water_edge().is_some() || self.default_raster_tone())
+            && self.default_raster_line()
+        {
+            self.line()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "render")]
     pub(crate) fn calibrated_line(&self) -> Option<LayerLineEffect> {
         self.calibrated_line_with_tone(false)
     }
@@ -706,11 +804,7 @@ impl LayerEffects {
     }
 
     #[cfg(feature = "render")]
-    fn calibrated_line_parameters(
-        &self,
-        allow_tone: bool,
-        monochrome: bool,
-    ) -> Option<LayerLineEffect> {
+    fn line_controls(&self, monochrome: bool) -> Option<LayerLineEffect> {
         let line = self.line()?;
         if self.sections.len() != 8
             || line.black_fill > 1
@@ -748,14 +842,37 @@ impl LayerEffects {
         if !(1..=8).contains(&points.len())
             || points.any(|[position, density]| position > 255 || density > 100)
             || self.sections[3].parameters.as_ref() != 1_u32.to_be_bytes()
-            || (self.trailing.as_ref() != [1_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()
-                && !(monochrome
-                    && self.trailing.as_ref()
-                        == [0_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()))
+        {
+            return None;
+        }
+        Some(line)
+    }
+
+    #[cfg(feature = "render")]
+    fn calibrated_line_parameters(
+        &self,
+        allow_tone: bool,
+        monochrome: bool,
+    ) -> Option<LayerLineEffect> {
+        let line = self.line_controls(monochrome)?;
+        if self.trailing.as_ref() != [1_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()
+            // EX 5.1.4 writes a zero leading word for standalone raster lines,
+            // including edited controls. The combination rules below still
+            // require measured settings for other active effects.
+            && !((monochrome || !allow_tone || self.default_raster_line()) && self.raster_trailer())
         {
             return None;
         }
         for index in [0, 1, 2] {
+            if index == 0
+                && !monochrome
+                && !allow_tone
+                && self.edge().is_some()
+                && self.default_raster_line()
+                && self.calibrated_edge_parameters(false).is_some()
+            {
+                continue;
+            }
             if index == 1 && allow_tone {
                 continue;
             }
@@ -877,10 +994,55 @@ impl LayerEffects {
     }
 
     #[cfg(feature = "render")]
+    // EX 5.1.4 can save a zero leading trailer word on a raster without a border.
+    pub(crate) fn raster_trailer(&self) -> bool {
+        self.trailing.as_ref() == [0_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn default_raster_boundary(&self) -> bool {
+        if let Some(water) = self.water_edge() {
+            water.range == 2.0
+                && match water.expression {
+                    0 => {
+                        water.transparency == 50.0 && water.brightness == 20.0 && water.blur == 10.0
+                    }
+                    1 => water.strength == 100.0 && water.vividness == 50.0,
+                    _ => false,
+                }
+        } else {
+            self.edge()
+                .is_some_and(|edge| edge.width == 3.0 && edge.color == [u32::MAX; 3])
+        }
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn default_raster_tone(&self) -> bool {
+        self.default_raster_screen() && self.tone().is_some_and(|t| t.shape == 1)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn default_raster_screen(&self) -> bool {
+        self.tone().is_some_and(|t| {
+            t.resolution == 72.0
+                && t.frequency == 60.0
+                && t.color_source == 0
+                && (1..=24).contains(&t.shape)
+                && t.angle == 45
+                && t.position == [0.0; 2]
+        }) && self.tone_opacity_reflection_raw() == Some(1)
+            && self.tone_posterization_enabled_raw() == Some(0)
+    }
+
+    #[cfg(feature = "render")]
     pub(crate) fn calibrated_tone(&self) -> Option<LayerToneEffect> {
         self.calibrated_tone_with_line(false)
             .or_else(|| self.calibrated_edge_tone().map(|(_, tone)| tone))
             .or_else(|| self.calibrated_standard_tone().map(|(_, tone)| tone))
+            .or_else(|| {
+                self.calibrated_vivid_water()?;
+                self.calibrated_tone_parameters(false, false, true)
+            })
     }
 
     #[cfg(feature = "render")]
@@ -888,12 +1050,18 @@ impl LayerEffects {
         let tone = self.calibrated_tone_parameters(false, true, false)?;
         (tone.color_source == 2
             && tone.specified_density <= 100
-            && tone.resolution == 72.0
-            && tone.frequency == 60.0
-            && tone.shape == 7
-            && tone.noise_size == 23
+            && (tone.shape == 7
+                && tone.resolution == 72.0
+                && tone.noise_size == 23
+                && tone.frequency == 60.0
+                && tone.angle == 45
+                || tone.shape == 1
+                    && matches!(tone.resolution, 72.0 | 600.0)
+                    && (5.0..=85.0).contains(&tone.frequency)
+                    && tone.screen_pitch() <= 120.0
+                    && tone.angle < 360
+                    && tone.noise_size == 10)
             && tone.noise_coefficient == 0
-            && tone.angle == 45
             && tone.position == [0.0; 2]
             && self.tone_opacity_reflection_raw() == Some(1)
             && self.tone_posterization_enabled_raw() == Some(0))
@@ -913,31 +1081,81 @@ impl LayerEffects {
         allow_edge: bool,
     ) -> Option<LayerToneEffect> {
         let tone = self.tone()?;
-        let frequency_measured = if tone.resolution == 72.0 {
-            matches!(
-                tone.frequency,
-                8.0 | 9.0 | 10.0 | 12.0 | 14.4 | 18.0 | 30.0 | 60.0
-            )
-        } else {
-            matches!(tone.resolution, 96.0 | 144.0 | 300.0 | 600.0)
+        // The circular 45° screen rounds after projecting the pitch. Other shapes
+        // and rotations have independent, smaller work tables.
+        let print_circle = matches!(
+            tone.resolution,
+            72.0 | 96.0 | 144.0 | 300.0 | 350.0 | 600.0 | 1200.0
+        ) && (5.0..=85.0).contains(&tone.frequency)
+            && tone.shape == 1
+            && tone.angle == 45
+            && tone.color_source == 0
+            && !allow_fill
+            && !allow_edge
+            && !allow_line
+            && tone.screen_pitch() <= LayerToneEffect::MAX_DIAGONAL_PITCH;
+        // General rotations use a bounded, discrete lattice. Keep the
+        // larger print screen separate from the small-cell renderer.
+        let standalone_screen = tone.angle < 360
+            && tone.color_source == 0
+            && matches!(tone.resolution, 72.0 | 600.0)
+            && tone.frequency == 60.0
+            && tone
+                .position
+                .iter()
+                .all(|p| p.fract() == 0.0 && (-100.0..=100.0).contains(p))
+            && self.raster_trailer()
+            && !allow_fill
+            && !allow_edge
+            && !allow_line;
+        let rotated_circle = standalone_screen && tone.shape == 1;
+        let raster_noise = standalone_screen
+            && tone.shape == 7
+            && (10..=1000).contains(&tone.noise_size)
+            && tone.noise_coefficient <= 1000;
+        // A 600 dpi, 60 lpi diagonal cell has 7² + 7² samples. Only
+        // standalone raster screens use this extended shape range.
+        let print_shape = standalone_screen
+            && tone.resolution == 600.0
+            && tone.angle == 45
+            && tone.position == [0.0; 2]
+            && tone.noise_size == 30
+            && tone.noise_coefficient == 0;
+        let density_screen =
+            tone.raster_density_screen() && !allow_fill && !allow_edge && !allow_line;
+        let fill_circle =
+            allow_fill && tone.shape == 1 && tone.color_source == 2 && tone.noise_size == 10;
+        let frequency_measured = fill_circle
+            || density_screen
+            || raster_noise
+            || print_shape
+            || rotated_circle
+            || print_circle
+            || (tone.resolution == 72.0
+                && matches!(
+                    tone.frequency,
+                    8.0 | 9.0 | 10.0 | 12.0 | 14.4 | 18.0 | 30.0 | 60.0
+                ))
+            || (matches!(tone.resolution, 96.0 | 144.0 | 300.0 | 600.0)
                 && [8.0, 9.0, 10.0]
                     .into_iter()
-                    .any(|f| tone.frequency == tone.resolution * f / 72.0)
-        };
+                    .any(|f| tone.frequency == tone.resolution * f / 72.0));
+        let angle_measured = fill_circle
+            || rotated_circle
+            || matches!(tone.angle, 0 | 15 | 30 | 45 | 60 | 75)
+            || (tone.angle == 90 && tone.shape == 1 && matches!(tone.frequency, 30.0 | 60.0));
         if !frequency_measured
             || tone.color_source > if allow_fill { 2 } else { 1 }
             || !matches!(tone.shape, 1..=24)
-            || (tone.shape >= 8 && tone.resolution != 72.0)
+            || (tone.shape >= 7 && tone.resolution != 72.0 && !print_shape && !raster_noise)
             || (tone.shape == 7
-                && (tone.resolution != 72.0
-                    || !matches!(tone.noise_size, 10 | 23 | 30 | 999 | 1000)
+                && !raster_noise
+                && (!matches!(tone.noise_size, 10 | 23 | 30 | 999 | 1000)
                     || !matches!(tone.noise_coefficient, 0 | 1 | 100 | 1000)
                     || !matches!(tone.angle, 0 | 45 | 90 | 135)))
             || (tone.shape != 7
-                && (!matches!(tone.angle, 0 | 15 | 30 | 45 | 60 | 75 | 90)
-                    || (tone.angle == 90
-                        && (tone.shape != 1 || !matches!(tone.frequency, 30.0 | 60.0)))
-                    || tone.noise_size != 30
+                && (!angle_measured
+                    || (!fill_circle && tone.noise_size != 30)
                     || tone.noise_coefficient != 0))
             || self.sections.len() != 8
         {
@@ -953,23 +1171,36 @@ impl LayerEffects {
             }
         }
         if p.get(52..60)? != [0; 8]
-            || tone.position_index().is_none()
-            || (tone.position != [0.0; 2] && tone.resolution != 72.0)
+            || (!rotated_circle
+                && !raster_noise
+                && !density_screen
+                && (!tone.has_legacy_position()
+                    || (tone.position != [0.0; 2] && tone.resolution != 72.0)))
             || (!allow_edge && self.sections[0].parameters.get(..4)? != [0; 4])
             || self.sections[2].parameters.get(..4)? != [0; 4]
-            || (!allow_line && self.sections[7].parameters.get(..4)? != [0; 4])
+            || (!allow_line
+                && self.sections[7].parameters.get(..4)? != [0; 4]
+                && !(allow_edge && self.default_raster_tone() && self.default_raster_line()))
             || !matches!(self.tone_opacity_reflection_raw(), Some(0 | 1))
-            || (tone.resolution != 72.0 && self.tone_opacity_reflection_raw() != Some(1))
+            || (tone.resolution != 72.0
+                && !density_screen
+                && self.tone_opacity_reflection_raw() != Some(1))
             || self.trailing.as_ref()
                 != [u32::from(!allow_fill), 1, 200, 1, 1]
                     .map(u32::to_be_bytes)
                     .concat()
+                // EX 5.1.4 records the same trailer for all raster dot
+                // shapes. Keep fill, edge and line combinations separate.
+                && !(!allow_edge
+                    && !allow_fill
+                    && (!allow_line || self.default_raster_tone())
+                    && self.raster_trailer())
         {
             return None;
         }
         match self.tone_posterization_enabled_raw()? {
             0 => {}
-            1 if tone.resolution == 72.0 => {
+            1 if tone.resolution == 72.0 || density_screen => {
                 let mut points = self.tone_posterization_points_raw()?;
                 if !(1..=8).contains(&points.len())
                     || points.any(|[position, density]| position > 255 || density > 100)
@@ -991,7 +1222,8 @@ impl LayerEffects {
             || tone.position != [0.0; 2]
             || !matches!(line.directions, [1, 1, 1, 1] | [0, 1, 0, 0] | [1, 0, 1, 0])
             || !matches!(line.detection, 0 | 15 | 128 | 255)
-            || !matches!(line.black_threshold.to_be_bytes()[0], 0 | 128 | 255)
+            || !(matches!(line.black_threshold.to_be_bytes()[0], 0 | 128 | 255)
+                || self.default_raster_line() && self.default_raster_tone())
         {
             return None;
         }
@@ -1011,6 +1243,9 @@ impl LayerEffects {
     ) -> Option<(LayerWaterEdgeEffect, LayerToneEffect)> {
         let water = self.calibrated_standard_water_parameters(true)?;
         let tone = self.calibrated_tone_parameters(false, false, true)?;
+        if self.default_raster_boundary() && self.default_raster_tone() {
+            return Some((water, tone));
+        }
         (tone.resolution == 72.0
             && tone.frequency == 30.0
             && tone.color_source == 1
@@ -1038,6 +1273,13 @@ impl LayerEffects {
             return None;
         }
         for name in ["EffectTone", "EffectTextureMap", "EffectLine"] {
+            if name == "EffectLine"
+                && (!allow_tone || self.default_raster_tone())
+                && self.default_raster_boundary()
+                && self.default_raster_line()
+            {
+                continue;
+            }
             if allow_tone && name == "EffectTone" {
                 continue;
             }
@@ -1072,6 +1314,19 @@ impl LayerEffects {
             return None;
         }
         for name in ["EffectTone", "EffectTextureMap", "EffectLine"] {
+            if name == "EffectLine" && self.default_raster_boundary() && self.default_raster_line()
+            {
+                continue;
+            }
+            if name == "EffectTone"
+                && self.default_raster_boundary()
+                && self.default_raster_tone()
+                && self
+                    .calibrated_tone_parameters(false, false, true)
+                    .is_some()
+            {
+                continue;
+            }
             if self
                 .sections
                 .iter()
@@ -1095,6 +1350,12 @@ impl LayerEffects {
     pub(crate) fn calibrated_edge_tone(&self) -> Option<(LayerEdgeEffect, LayerToneEffect)> {
         let edge = self.calibrated_edge_parameters(true)?;
         let tone = self.calibrated_tone_parameters(false, false, true)?;
+        if edge.width().fract() == 0.0
+            && edge.rgb_raw() == [u32::MAX; 3]
+            && self.default_raster_tone()
+        {
+            return Some((edge, tone));
+        }
         ([0.5, 2.0, 5.0, 10.0].contains(&edge.width())
             && tone.resolution == 72.0
             && tone.frequency == 30.0
@@ -1123,7 +1384,7 @@ impl LayerEffects {
             || self.sections.len() != 8
             || self.trailing.as_ref() != LEGACY_TRAILER
             || self.sections[3].parameters.as_ref() != 1_u32.to_be_bytes()
-            || !(0.1..=32.0).contains(&edge.width())
+            || !(0.1..=40.0).contains(&edge.width())
         {
             return None;
         }
@@ -1136,7 +1397,13 @@ impl LayerEffects {
     #[cfg(feature = "render")]
     fn calibrated_edge_parameters(&self, allow_tone: bool) -> Option<LayerEdgeEffect> {
         let edge = self.edge()?;
-        if !(0.1..=10.0).contains(&edge.width) || self.sections.len() != 8 {
+        // The tone path additionally restricts widths to measured rings.
+        let max_width = if !allow_tone && edge.opacity_reflection_raw() == Some(0) {
+            40.0
+        } else {
+            32.0
+        };
+        if !(0.1..=max_width).contains(&edge.width) || self.sections.len() != 8 {
             return None;
         }
         for name in [
@@ -1145,6 +1412,13 @@ impl LayerEffects {
             "EffectWaterEdge",
             "EffectLine",
         ] {
+            if name == "EffectLine"
+                && (!allow_tone || self.default_raster_tone())
+                && self.default_raster_boundary()
+                && self.default_raster_line()
+            {
+                continue;
+            }
             if allow_tone && name == "EffectTone" {
                 continue;
             }
@@ -1153,10 +1427,19 @@ impl LayerEffects {
                 return None;
             }
         }
-        if self.sections[3].parameters.as_ref() != 1_u32.to_be_bytes()
-            || self.trailing.as_ref() != [1_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()
-        {
+        if self.sections[3].parameters.as_ref() != 1_u32.to_be_bytes() {
             return None;
+        }
+        if self.trailing.as_ref() != [1_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat() {
+            let aa = edge.antialias_raw()?;
+            if allow_tone
+                || edge.width < 1.0
+                || aa > 1
+                || self.sections[7].parameters.get(..4)? != [0; 4]
+                || self.trailing.as_ref() != [1_u32, aa, 200, 0, 1].map(u32::to_be_bytes).concat()
+            {
+                return None;
+            }
         }
         Some(edge)
     }

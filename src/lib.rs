@@ -95,6 +95,8 @@ pub use external::{
     Block, BlockData, BlockParameters, BlockPayload, ByteOrder, ExternalBody, ExternalObject,
     LengthPrefixedZlib, MediaKind,
 };
+#[cfg(feature = "render")]
+pub use fontdb::Database as FontDatabase;
 pub use limits::Limits;
 #[cfg(feature = "sqlite")]
 pub use model::{BlendMode, Canvas, CanvasPreview, Document, Layer, LayerKind, LayerTree, Project};
@@ -107,7 +109,7 @@ pub use raster::{
     Rgba8PixelsMut,
 };
 #[cfg(feature = "render")]
-pub use render::{CanvasRender, PaperPolicy, RenderOptions, RenderReport};
+pub use render::{CanvasRender, LayerComp, PaperPolicy, RenderOptions, RenderReport, RenderState};
 #[cfg(feature = "sqlite")]
 pub use ruler::{
     Ruler, RulerCurveData, RulerCurvePoint, RulerKind, RulerLayerData, RulerPoint, RulerVanishPoint,

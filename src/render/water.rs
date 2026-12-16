@@ -304,6 +304,7 @@ mod tests {
             current: 400,
             peak: 400,
             limit: 975,
+            ..Default::default()
         };
         assert!(matches!(
             working.charge(plan.working_bytes()),

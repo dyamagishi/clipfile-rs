@@ -9,15 +9,55 @@ use std::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
-    const USAGE: &str = "usage: export_canvas input.clip canvas-id new-output.png [--hide-paper] [--embed-icc [--rgb-profile working-rgb.icc]]";
+    const USAGE: &str = "usage: export_canvas input.clip canvas-id new-output.png [--font path.ttf]... [--hide-paper] [--source-only] [--omit-drafts] [--omit-text] [--working-mib N] [--comp ID] [--show ID] [--hide ID] [--embed-icc [--rgb-profile working-rgb.icc]]";
     if args.len() < 3 {
         return Err(USAGE.into());
     }
     let (mut hide_paper, mut embed_icc) = (false, false);
+    let mut fonts = clipfile::FontDatabase::new();
     let mut rgb_profile = None;
+    let mut state = clipfile::RenderState {
+        allow_caches: true,
+        ..Default::default()
+    };
+    let mut working_bytes = None;
     let mut flags = args[3..].iter();
     while let Some(argument) = flags.next() {
         match argument.to_str() {
+            Some("--working-mib") => {
+                working_bytes = Some(
+                    flags
+                        .next()
+                        .and_then(|s| s.to_str())
+                        .ok_or(USAGE)?
+                        .parse::<u64>()?
+                        .checked_mul(1024 * 1024)
+                        .ok_or(USAGE)?,
+                );
+            }
+            Some("--omit-text") => state.omit_text = true,
+            Some("--omit-drafts") => state.omit_drafts = true,
+            Some("--source-only") => state.allow_caches = false,
+            Some(flag @ ("--show" | "--hide" | "--comp")) => {
+                let id = flags
+                    .next()
+                    .and_then(|s| s.to_str())
+                    .ok_or(USAGE)?
+                    .parse()?;
+                if flag == "--comp" {
+                    state.comp = Some(id);
+                } else {
+                    state.visibility.insert(id, flag == "--show");
+                }
+            }
+            Some("--font") => {
+                let path = flags.next().ok_or(USAGE)?;
+                let before = fonts.len();
+                fonts.load_font_file(path)?;
+                if fonts.len() == before {
+                    return Err(format!("No usable font in {path:?}").into());
+                }
+            }
             Some("--hide-paper") if !hide_paper => hide_paper = true,
             Some("--embed-icc") if !embed_icc => embed_icc = true,
             Some("--rgb-profile") if rgb_profile.is_none() => {
@@ -39,6 +79,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
     let mut clip = ClipFile::open(File::open(&args[0])?)?;
     let mut options = RenderOptions::default();
+    if let Some(limit) = working_bytes {
+        options.max_working_bytes = limit;
+    }
     if hide_paper {
         options.paper = PaperPolicy::Hidden;
     }
@@ -64,7 +107,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let rendered = clip.render_canvas(canvas_id, options)?;
+    let rendered = if state.omit_text
+        || state.omit_drafts
+        || !state.allow_caches
+        || state.comp.is_some()
+        || !state.visibility.is_empty()
+    {
+        fonts.load_system_fonts();
+        clip.render_state(canvas_id, options, &state, Some(&fonts))?
+    } else if fonts.is_empty() {
+        clip.render_canvas(canvas_id, options)?
+    } else {
+        fonts.load_system_fonts();
+        clip.render_canvas_with_fonts(canvas_id, options, &fonts)?
+    };
     let output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -89,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     result?;
     eprintln!(
-        "experimental cached reconstruction; input-specific CSP equivalence UNVERIFIED; see docs/compositing.md for the validated finite matrix; {:?}",
+        "experimental canvas reconstruction; input-specific CSP equivalence UNVERIFIED; see docs/compositing.md for the validated finite matrix; {:?}",
         rendered.report
     );
     Ok(())

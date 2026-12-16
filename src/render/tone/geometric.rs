@@ -2,7 +2,9 @@
 
 use super::{Point, density_words};
 
-pub(super) const MAX_POINTS: usize = 90;
+// The diagonal 600 dpi / 60 lpi screen has 98 points. Keep the
+// shape workspaces as large as the cell builder's output buffer.
+pub(super) const MAX_POINTS: usize = 128;
 
 pub(super) fn rectangular(
     points: &mut [Point],

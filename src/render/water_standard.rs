@@ -9,6 +9,7 @@ pub(super) struct Plan {
     width: usize,
     height: usize,
     domain: (usize, usize),
+    blur_domain: (usize, usize),
     query_bounds: Option<(i64, i64, i64, i64)>,
     radius: usize,
     effect: LayerWaterEdgeEffect,
@@ -101,6 +102,11 @@ fn prepare_internal(
         width,
         height,
         domain,
+        blur_domain: if query_bounds.is_none() {
+            (image.width() as usize, image.height() as usize)
+        } else {
+            domain
+        },
         query_bounds,
         radius,
         effect,
@@ -109,8 +115,28 @@ fn prepare_internal(
 }
 
 fn source_word(alpha: u8) -> u32 {
-    let level = u32::from(alpha / 2);
-    level * 258 + (level >> 6)
+    // Source and neighborhood use the same packed weight. The low bit
+    // survives even when adjacent alphas map to the same output byte.
+    u32::from(alpha / 2) * 258 + u32::from(alpha % 2)
+}
+
+fn output_alpha(word: u32) -> u8 {
+    (word.saturating_sub(1) / 128).min(255) as u8
+}
+
+fn mix_filtered(pixel: &mut [u8], filtered: [u8; 4]) {
+    let source = source_word(pixel[3]);
+    let ring = (u32::from(filtered[3]) * 257).div_ceil(2);
+    // The color blend retains one unit of source weight even
+    // over a clear pixel. Coverage still uses the actual sum.
+    let color_weight = source.max(1);
+    let denominator = color_weight + ring;
+    for channel in 0..3 {
+        let numerator =
+            color_weight * u32::from(pixel[channel]) + ring * u32::from(filtered[channel]);
+        pixel[channel] = ((numerator * 2 + denominator) / (2 * denominator)) as u8;
+    }
+    pixel[3] = output_alpha(source + ring);
 }
 
 fn bayer(x: i64, y: i64) -> u32 {
@@ -138,8 +164,8 @@ fn boundary(pixel: &[u8], brightness: f64, channel: usize) -> f64 {
 }
 
 /// RGBA8 separable filtering: retain unquantized alpha for unpremultiplication,
-/// then floor both alpha and color at each pass. Taps outside the allocated
-/// tile frame do not contribute to the divisor.
+/// then floor both alpha and color at each pass. Unmasked blur excludes
+/// taps beyond the decoded image. Masked blur uses the allocated tile frame.
 fn filter_pixel(
     pixels: &[u8],
     plan: &Plan,
@@ -156,7 +182,7 @@ fn filter_pixel(
         let sy = y as i64 + if horizontal { 0 } else { delta };
         let gx = plan.left as i64 + sx;
         let gy = plan.top as i64 + sy;
-        if gx < 0 || gy < 0 || gx >= plan.domain.0 as i64 || gy >= plan.domain.1 as i64 {
+        if gx < 0 || gy < 0 || gx >= plan.blur_domain.0 as i64 || gy >= plan.blur_domain.1 as i64 {
             continue;
         }
         divisor += tap;
@@ -185,25 +211,6 @@ pub(super) fn apply(
     image: &RasterImage,
     plan: Plan,
     origin: (i64, i64),
-) -> Result<(RasterImage, (i64, i64))> {
-    apply_internal(image, plan, origin, false)
-}
-
-/// Measured source/ring RGB normalization when water feeds circle-tone density.
-/// Standalone RGBA output retains its separately qualified weight conversion.
-pub(super) fn apply_before_tone(
-    image: &RasterImage,
-    plan: Plan,
-    origin: (i64, i64),
-) -> Result<(RasterImage, (i64, i64))> {
-    apply_internal(image, plan, origin, true)
-}
-
-fn apply_internal(
-    image: &RasterImage,
-    plan: Plan,
-    origin: (i64, i64),
-    before_tone: bool,
 ) -> Result<(RasterImage, (i64, i64))> {
     let (w, h) = (plan.width, plan.height);
     let mut output = vec![0_u8; w * h * 4];
@@ -285,7 +292,7 @@ fn apply_internal(
                 .unwrap();
             // The neighborhood alpha uses the same word expansion before
             // the blurred and unblurred ring branches.
-            let field = u32::from(alpha / 2) * 258 + u32::from(alpha % 2);
+            let field = source_word(alpha);
             let word = f64::from(field) * gain;
             if blur > 0.0 {
                 ring[at + 3] = (word * 255.0 / 32768.0 + 0.50000001).floor().min(255.0) as u8;
@@ -298,9 +305,9 @@ fn apply_internal(
                 }
             } else {
                 let source = f64::from(source_word(pixel[3]));
-                let denominator = source + word + 1.0;
+                let denominator = source + word;
                 let result: [u8; 3] = std::array::from_fn(|channel| {
-                    (((source + 1.0) * f64::from(pixel[channel])
+                    ((source * f64::from(pixel[channel])
                         + word * boundary(pixel, plan.effect.brightness_influence(), channel))
                         / denominator
                         + 0.50000001)
@@ -308,8 +315,7 @@ fn apply_internal(
                         .clamp(0.0, 255.0) as u8
                 });
                 output[at..at + 3].copy_from_slice(&result);
-                output[at + 3] =
-                    (((source + word + 0.50000001).floor() / 128.0).floor()).min(255.0) as u8;
+                output[at + 3] = output_alpha((source + word + 0.50000001) as u32);
             }
         }
     }
@@ -331,21 +337,7 @@ fn apply_internal(
             for x in 0..w {
                 let filtered = filter_pixel(&horizontal, &plan, x, y, false, &taps);
                 let at = (y * w + x) * 4;
-                let source = source_word(output[at + 3]);
-                let ring = (u32::from(filtered[3]) * 257).div_ceil(2);
-                let denominator = if before_tone {
-                    (source + ring).max(1)
-                } else {
-                    source + ring + 1
-                };
-                for channel in 0..3 {
-                    let weight = if before_tone { source } else { source + 1 };
-                    let numerator = weight * u32::from(output[at + channel])
-                        + ring * u32::from(filtered[channel]);
-                    output[at + channel] =
-                        ((numerator * 2 + denominator) / (2 * denominator)) as u8;
-                }
-                output[at + 3] = ((source + ring) / 128).min(255) as u8;
+                mix_filtered(&mut output[at..at + 4], filtered);
             }
         }
     }
@@ -361,6 +353,33 @@ fn apply_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_low_bit_and_upper_inclusive_alpha_bins() {
+        assert_eq!(
+            [0, 1, 2, 3, 128, 129, 254, 255].map(source_word),
+            [0, 1, 258, 259, 16512, 16513, 32766, 32767]
+        );
+        assert_eq!(
+            [0, 1, 127, 128, 129, 256, 257, 32768, 65535].map(output_alpha),
+            [0, 0, 0, 0, 1, 1, 2, 255, 255]
+        );
+        assert_eq!(
+            [126, 127, 128, 129, 130, 131].map(|a| output_alpha(source_word(a))),
+            [126, 126, 128, 129, 131, 131]
+        );
+    }
+
+    #[test]
+    fn blurred_rgb_keeps_a_minimum_weight_only_at_zero_coverage() {
+        let mut clear = [0; 4];
+        mix_filtered(&mut clear, [0, 107, 0, 1]);
+        assert_eq!(clear, [0, 106, 0, 1]);
+        // An extra unit of weight at nonzero coverage lowers green to 129.
+        let mut ink = [66, 66, 66, 4];
+        mix_filtered(&mut ink, [43, 137, 43, 34]);
+        assert_eq!(ink, [45, 130, 45, 38]);
+    }
 
     fn effect() -> LayerWaterEdgeEffect {
         let mut raw = vec![0; 4];
@@ -445,6 +464,23 @@ mod tests {
     }
 
     #[test]
+    fn unmasked_blur_excludes_padding_from_the_divisor_only() {
+        let image = point(19, 18);
+        let unmasked = prepare(&image, effect()).unwrap();
+        let masked = prepare_for_canvas(&image, effect(), (0, 0), (256, 19)).unwrap();
+        assert_eq!(unmasked.domain, masked.domain);
+        let mut pixels = vec![0; unmasked.width * unmasked.height * 4];
+        let x = 128 - unmasked.left;
+        let y = 18 - unmasked.top;
+        pixels[(y * unmasked.width + x) * 4 + 3] = 240;
+        // The last row has two in-image taps. The masked operation includes
+        // the third, transparent tap in the allocated tile as well.
+        let alpha = |plan| filter_pixel(&pixels, plan, x, y, false, &[1, 1, 1])[3];
+        assert_eq!(alpha(&unmasked), 120);
+        assert_eq!(alpha(&masked), 80);
+    }
+
+    #[test]
     fn crop_memory_is_bounded_and_charged_before_filter_allocation() {
         let image = point(2048, 1000);
         let plan = prepare(&image, effect()).unwrap();
@@ -455,6 +491,7 @@ mod tests {
             current: image.pixels().len() as u64,
             peak: image.pixels().len() as u64,
             limit: image.pixels().len() as u64 + bytes - 1,
+            ..Default::default()
         };
         let before = working.current;
         assert!(matches!(
