@@ -21,3 +21,7 @@ tester/
 # Local coverage and fuzzing output
 coverage/
 *.profraw
+
+# Keep local CLIP documents and project files out of version control.
+*.[cC][lL][iI][pP]
+*.[cC][mM][cC]
