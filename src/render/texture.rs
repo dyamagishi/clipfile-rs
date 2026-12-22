@@ -28,6 +28,18 @@ pub(super) enum Placement {
         reverse: (bool, bool),
         rotated: bool,
     },
+    Nearest {
+        reduction: u32,
+        repeat: bool,
+        origin: (i64, i64),
+        size: (u32, u32),
+    },
+    Tiled {
+        nearest: bool,
+        mirror: bool,
+        inverse: [[f64; 3]; 2],
+        reduction: u32,
+    },
     Oblique {
         // Rows of the inverse transform in source pixel-center coordinates.
         inverse: [[f64; 3]; 2],
@@ -42,12 +54,16 @@ fn taps(pos: u32, src: u32, dst: u32, rotated: bool) -> [(usize, u32); 2] {
     // Model the measured phase with a truncated fixed-point step and
     // rounded-up first center. Recomputing each ratio independently puts
     // later exact half pixels one bin too high at e.g. 150% enlargement.
+    let fixed = (sample_center(pos, src, dst) >> 24) as i64 - 128;
+    fixed_taps(fixed, src, rotated)
+}
+
+fn sample_center(pos: u32, src: u32, dst: u32) -> u64 {
     let span = u64::from(src) << 32;
     let step = span / u64::from(dst);
     let center = span.div_ceil(2 * u64::from(dst));
     // pos < dst, so the last center is still inside the source span.
-    let fixed = ((step * u64::from(pos) + center) >> 24) as i64 - 128;
-    fixed_taps(fixed, src, rotated)
+    step * u64::from(pos) + center
 }
 
 fn fixed_taps(fixed: i64, src: u32, rotated: bool) -> [(usize, u32); 2] {
@@ -70,7 +86,11 @@ fn pixel(image: &RasterImage, x: usize, y: usize) -> [u8; 4] {
 
 // Use the same straight-alpha reconstruction for bilinear sampling and
 // successive 2x2 reductions. Each reduction truncates to bytes separately.
-fn weighted(samples: impl Iterator<Item = ([u8; 4], u32)>, total: u32) -> [u8; 4] {
+fn weighted(
+    samples: impl Iterator<Item = ([u8; 4], u32)>,
+    total: u32,
+    round_opaque: bool,
+) -> [u8; 4] {
     let mut coverage = 0;
     let mut rgb = [0_u32; 3];
     for (p, w) in samples {
@@ -83,7 +103,14 @@ fn weighted(samples: impl Iterator<Item = ([u8; 4], u32)>, total: u32) -> [u8; 4
     if coverage == 0 {
         return [0; 4];
     }
-    let [r, g, b] = rgb.map(|v| (v / coverage) as u8);
+    // Opaque transformed color samples round to the nearest byte.
+    // Retain truncation for transparent edges and intermediate mip levels.
+    let bias = if round_opaque && coverage == 255 * total {
+        coverage / 2
+    } else {
+        0
+    };
+    let [r, g, b] = rgb.map(|v| ((v + bias) / coverage) as u8);
     [r, g, b, (coverage / total) as u8]
 }
 
@@ -99,12 +126,63 @@ fn reduced_pixel(image: &RasterImage, x: usize, y: usize, step: u32) -> [u8; 4] 
             )
         }),
         4,
+        false,
     )
 }
 
 impl Placement {
+    /// Build the requested reduced tile once from the original pixels.
+    /// Repeated sampling otherwise recomputes up to 64 taps per texel.
+    pub(super) fn prepare_tile(
+        &mut self,
+        source: RasterImage,
+        working: &mut super::WorkingSet,
+    ) -> Result<RasterImage> {
+        let (Self::Tiled { reduction, .. } | Self::Nearest { reduction, .. }) = self else {
+            return Ok(source);
+        };
+        let step = *reduction;
+        if step == 1 {
+            return Ok(source);
+        }
+        let (w, h) = (source.width() / step, source.height() / step);
+        let mut pixels = working.canvas(w, h)?;
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = reduced_pixel(&source, i % w as usize, i / w as usize, step);
+        }
+        working.release(source.pixels().len() as u64);
+        *reduction = 1;
+        RasterImage::from_pixels(w, h, crate::PixelFormat::Rgba8, pixels)
+    }
+
     pub(super) fn sample(&self, image: &RasterImage, x: i64, y: i64) -> [u8; 4] {
         let (xs, ys, step) = match *self {
+            Self::Nearest {
+                reduction,
+                repeat,
+                origin,
+                size: (w, h),
+            } => {
+                // The rasterizer rounds the transformed tile once. Repeating
+                // the fractional source extent accumulates a phase error.
+                let (x, y) = (x - origin.0, y - origin.1);
+                let (x, y) = if repeat {
+                    (x.rem_euclid(i64::from(w)), y.rem_euclid(i64::from(h)))
+                } else {
+                    (x, y)
+                };
+                if x < 0 || y < 0 || x >= i64::from(w) || y >= i64::from(h) {
+                    return [0; 4];
+                }
+                let index =
+                    |p: i64, src: u32, dst: u32| (sample_center(p as u32, src, dst) >> 32) as usize;
+                return reduced_pixel(
+                    image,
+                    index(x, image.width() / reduction, w),
+                    index(y, image.height() / reduction, h),
+                    reduction,
+                );
+            }
             Self::Aligned {
                 origin,
                 size: (w, h),
@@ -129,6 +207,75 @@ impl Placement {
                     1,
                 )
             }
+            Self::Tiled {
+                inverse,
+                reduction,
+                nearest,
+                mirror,
+            } => {
+                let [u, v] = inverse
+                    .map(|[a, b, c]| ((x as f64 * a + y as f64 * b + c) * 256.).floor() as i64);
+                let (w, h) = (image.width() / reduction, image.height() / reduction);
+                // Enlarged, upright bilinear tiles reflect around the end
+                // texel on the reversed run. Rotated sampling and nearest
+                // sampling use the boundary between texels instead.
+                let reflected_center = !nearest
+                    && inverse[0][1] == 0.
+                    && inverse[1][0] == 0.
+                    && (0.0..1.0).contains(&inverse[0][0])
+                    && (0.0..1.0).contains(&inverse[1][1]);
+                let wrap = |i: i64, n: u32| {
+                    let n = i64::from(n);
+                    let pos = i.rem_euclid(n);
+                    if mirror && i.div_euclid(n) % 2 != 0 {
+                        (n - 1 - pos + i64::from(reflected_center)).min(n - 1) as usize
+                    } else {
+                        pos as usize
+                    }
+                };
+                if nearest {
+                    let index = |coord: i64, n: u32| {
+                        let i = (coord + 128) >> 8;
+                        // Rotated mirrored tiles count negative samples
+                        // from the previous tile before reflecting. This
+                        // phase shift also applies on even negative runs.
+                        let shift = mirror && inverse[0][1] != 0. && i < 0;
+                        wrap(i - i64::from(shift), n)
+                    };
+                    return reduced_pixel(image, index(u, w), index(v, h), reduction);
+                }
+                // In a rotated enlargement, negative runs count
+                // from the preceding texel, including on even repeats.
+                // Move both interpolation taps together across seams.
+                let half_turn = mirror
+                    && inverse[0][1] == 0.
+                    && inverse[1][0] == 0.
+                    && inverse[0][0] < 0.
+                    && inverse[1][1] < 0.
+                    && inverse[0][0] > -1.
+                    && inverse[1][1] > -1.;
+                let oblique = mirror && inverse[0][1] != 0. && reduction == 1;
+                let phase = |v: i64| {
+                    if (half_turn || oblique) && v < -128 {
+                        v - 256
+                    } else {
+                        v
+                    }
+                };
+                let (u, v) = (phase(u), phase(v));
+                let periodic = |v: i64, size: u32| {
+                    let index = v >> 8;
+                    let weight = (v & 255) as u32;
+                    [
+                        (wrap(index, size), 256 - weight),
+                        (wrap(index + 1, size), weight),
+                    ]
+                };
+                if reduction == 1 && (u | v) & 255 == 0 {
+                    return pixel(image, wrap(u >> 8, w), wrap(v >> 8, h));
+                }
+                (periodic(u, w), periodic(v, h), reduction)
+            }
             Self::Oblique { inverse, reduction } => {
                 let [u, v] = inverse
                     .map(|[a, b, c]| ((x as f64 * a + y as f64 * b + c) * 256.).floor() as i64);
@@ -145,6 +292,10 @@ impl Placement {
                     .map(move |(sx, wx)| (reduced_pixel(image, sx, sy, step), wx * wy))
             }),
             65536,
+            // Fractional corners and reductions may take the general
+            // inverse path even when the axes are aligned or swapped.
+            // Only genuinely oblique sampling rounds the color.
+            matches!(self, Self::Oblique { inverse, .. } if inverse[0][0] != 0. && inverse[0][1] != 0.),
         )
     }
 }
@@ -323,6 +474,168 @@ impl TextureTransfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_material_wraps_both_sides_of_a_fractional_seam() {
+        let image = RasterImage::from_pixels(
+            2,
+            1,
+            crate::PixelFormat::Rgba8,
+            vec![0, 0, 0, 255, 200, 200, 200, 255],
+        )
+        .unwrap();
+        let snapped = Placement::Nearest {
+            reduction: 1,
+            origin: (-1, 2),
+            size: (3, 1),
+            repeat: true,
+        };
+        for x in [-7, -1, 5] {
+            assert_eq!(snapped.sample(&image, x, 0)[0], 0);
+            assert_eq!(snapped.sample(&image, x + 1, 1)[0], 200);
+            assert_eq!(snapped.sample(&image, x + 2, 3)[0], 200);
+        }
+        let tile = Placement::Tiled {
+            mirror: false,
+            nearest: false,
+            inverse: [[1., 0., -0.25], [0., 1., 0.]],
+            reduction: 1,
+        };
+        for x in [-2, 0, 2] {
+            assert_eq!(tile.sample(&image, x, -1), [50, 50, 50, 255]);
+            assert_eq!(tile.sample(&image, x + 1, 2), [150, 150, 150, 255]);
+        }
+    }
+
+    #[test]
+    fn nearest_lookup_accumulates_the_truncated_step() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|i| super::sample_center(i, 4, 6) >> 32),
+            [0, 1, 1, 2, 2, 3]
+        );
+    }
+
+    #[test]
+    fn reflected_tiles_share_edge_samples_on_both_sides_of_the_origin() {
+        let image = RasterImage::from_pixels(
+            2,
+            2,
+            crate::PixelFormat::Rgba8,
+            [10, 30, 50, 70]
+                .into_iter()
+                .flat_map(|v| [v, v, v, 255])
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        // The oblique mirror uses the terminal texel on a negative
+        // reversed run. The positive reversed run shares the edge.
+        let oblique = Placement::Tiled {
+            nearest: true,
+            mirror: true,
+            reduction: 1,
+            inverse: [[1., -0.5, 0.], [0.5, 1., 0.]],
+        };
+        assert_eq!(oblique.sample(&image, 0, -1)[0], 70);
+        assert_eq!(oblique.sample(&image, 0, 2)[0], 70);
+        assert_eq!(oblique.sample(&image, 0, -3)[0], 30);
+        for nearest in [false, true] {
+            let tile = Placement::Tiled {
+                nearest,
+                mirror: true,
+                inverse: [[1., 0., 0.], [0., 1., 0.]],
+                reduction: 1,
+            };
+            assert_eq!(
+                [-2, -1, 0, 1, 2, 3].map(|x| tile.sample(&image, x, -1)[0]),
+                [30, 10, 10, 30, 30, 10]
+            );
+            assert_eq!(tile.sample(&image, -2, 2)[0], 70);
+        }
+        let tile = Placement::Tiled {
+            nearest: false,
+            mirror: true,
+            inverse: [[1., 0., -0.5], [0., 1., 0.]],
+            reduction: 1,
+        };
+        assert_eq!(
+            [0, 1, 2].map(|x| tile.sample(&image, x, 0)[0]),
+            [10, 20, 30]
+        );
+    }
+
+    #[test]
+    fn enlarged_mirror_keeps_the_forward_phase_and_reverses_at_the_last_texel() {
+        let image = crate::RasterImage::from_pixels(
+            3,
+            1,
+            crate::PixelFormat::Rgba8,
+            [10, 20, 30]
+                .into_iter()
+                .flat_map(|v| [v, v, v, 255])
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let tile = Placement::Tiled {
+            nearest: false,
+            mirror: true,
+            inverse: [[0.5, 0., 0.], [0., 0.5, 0.]],
+            reduction: 1,
+        };
+        assert_eq!(
+            [0, 2, 4, 6, 8, 10, -2].map(|x| tile.sample(&image, x, 0)[0]),
+            [10, 20, 30, 30, 30, 20, 20]
+        );
+    }
+
+    #[test]
+    fn half_turn_mirror_counts_backwards_before_interpolation() {
+        let image = crate::RasterImage::from_pixels(
+            3,
+            1,
+            crate::PixelFormat::Rgba8,
+            [10, 20, 30]
+                .into_iter()
+                .flat_map(|v| [v, v, v, 255])
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let tile = Placement::Tiled {
+            nearest: false,
+            mirror: true,
+            reduction: 1,
+            inverse: [[-0.5, 0., 0.], [0., -0.5, 0.]],
+        };
+        assert_eq!(
+            [-2, 0, 2, 3, 4, 6, 8].map(|x| tile.sample(&image, x, 0)[0]),
+            [20, 10, 20, 25, 30, 30, 20]
+        );
+    }
+
+    #[test]
+    fn opaque_oblique_samples_round_rgb_after_weighting() {
+        let image = RasterImage::from_pixels(
+            2,
+            1,
+            crate::PixelFormat::Rgba8,
+            vec![20, 0, 17, 255, 21, 255, 19, 255],
+        )
+        .unwrap();
+        let frame = Placement::Oblique {
+            inverse: [[0.8, 0.6, 0.5], [-0.6, 0.8, 0.]],
+            reduction: 1,
+        };
+        assert_eq!(frame.sample(&image, 0, 0), [21, 128, 18, 255]);
+        let quarter_turn = Placement::Oblique {
+            inverse: [[0., -0.75, 0.5], [0.75, 0., 0.]],
+            reduction: 1,
+        };
+        assert_eq!(quarter_turn.sample(&image, 0, 0), [20, 127, 18, 255]);
+        let reduction = Placement::Oblique {
+            inverse: [[1.25, 0., 0.5], [0., 1.25, 0.]],
+            reduction: 1,
+        };
+        assert_eq!(reduction.sample(&image, 0, 0), [20, 127, 18, 255]);
+    }
 
     #[test]
     fn oblique_samples_include_partial_coverage_across_the_edge() {

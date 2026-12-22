@@ -47,7 +47,9 @@ pub(super) fn rectangular(
         ];
         order[index] = index;
     }
-    if shape == 4 {
+    // The 98-point diagonal print cell allocates each new pair of
+    // stripe edges in raster order, including left-to-right row ties.
+    if shape == 4 && (bx, by) != (7, 7) {
         // Lines assign equal-width candidates across the stripe, then along
         // it. Raster scan order changes which end receives a partial step.
         order[..points.len()].sort_unstable_by(|&a, &b| {

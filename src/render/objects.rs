@@ -23,9 +23,29 @@ impl LayerObjects {
             layer
                 .objects()
                 .iter()
-                .any(|object| !object.text().trim().is_empty())
+                .any(|object| super::text::has_ink(object.text(), object.attributes()))
         });
-        Ok((!vectors.is_empty() || text.is_some()).then_some(Self { id, vectors, text }))
+        // Erasing the last stroke can remove the entire vector row.
+        // Only a declared vector layer with an actual object table
+        // represents an empty drawing. Missing chunks still fail on read.
+        let empty_vector = vectors.is_empty()
+            && text.is_none()
+            && database.schema().table("VectorObjectList").is_some()
+            && database
+                .schema()
+                .has_column("Layer", "DrawToRenderOffscreenType")
+            && database.connection().query_row(
+                "SELECT coalesce(DrawToRenderOffscreenType,0)=10 FROM Layer WHERE MainId=?1",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?;
+        Ok(
+            (!vectors.is_empty() || text.is_some() || empty_vector).then_some(Self {
+                id,
+                vectors,
+                text,
+            }),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -61,7 +81,7 @@ impl LayerObjects {
                 .iter()
                 .all(|column| database.schema().has_column(table, column))
         }) && database.schema().has_column("BrushStyle", "StyleFlag");
-        let mut text_offset = offset;
+        let mut text_renderer = super::text::TextRenderer::new(dpi);
         let balloon_id = if self
             .text
             .as_ref()
@@ -95,27 +115,7 @@ impl LayerObjects {
         } else {
             None
         };
-        let taper = if stream_fill.is_some()
-            && [
-                "LayerId",
-                "BrushStyleIndex",
-                "InOutType",
-                "UseIn",
-                "UseOut",
-                "OutRatio",
-                "CanvasId",
-            ]
-            .iter()
-            .all(|c| database.schema().has_column("StreamLine", c))
-            && has_aa
-        {
-            database.connection().query_row(
-                "SELECT s.OutRatio FROM StreamLine s JOIN BrushStyle b ON b.CanvasId=s.CanvasId AND b.MainId=s.BrushStyleIndex
-                 WHERE s.LayerId=?1 AND s.InOutType=1 AND s.UseOut=1 AND s.UseIn=0 AND b.AntiAlias=0 AND s.OutRatio>0 AND s.OutRatio<=1",
-                 [self.id],|r|r.get::<_,f32>(0)).optional()?
-        } else {
-            None
-        };
+        let taper = stream_taper(database, self.id)?;
         for source in &self.vectors {
             let data = clip.read_vector(database, source, clip.limits())?;
             if stream_fill == Some(source.id()) {
@@ -126,19 +126,33 @@ impl LayerObjects {
                 }
                 continue;
             }
-            if balloon_id == Some(source.id())
-                && let Some(center) = balloon_center(&data)
+            if balloon_id == Some(source.id()) {
+                text_renderer.frames = data
+                    .strokes()
+                    .filter(|s| {
+                        s.is_closed()
+                            && s.kind() == Some(crate::VectorStrokeKind::Frame)
+                            && !super::vector::is_tail(*s)
+                    })
+                    .map(|stroke| {
+                        stroke
+                            .bounds()
+                            .map(|b| [b.left(), b.top(), b.right(), b.bottom()].map(i64::from))
+                    })
+                    .collect();
+            }
+            if has_aa
+                && super::vector::ribbon::draw(
+                    clip,
+                    database,
+                    source.canvas_id(),
+                    &data,
+                    &mut pixmap.as_mut(),
+                    transform,
+                    working,
+                )?
             {
-                text_offset = (
-                    offset
-                        .0
-                        .checked_add(center.0)
-                        .ok_or(Error::OffsetOverflow)?,
-                    offset
-                        .1
-                        .checked_add(center.1)
-                        .ok_or(Error::OffsetOverflow)?,
-                );
+                continue;
             }
             let stats = super::vector::draw_vector(
                 &mut pixmap.as_mut(),
@@ -165,9 +179,8 @@ impl LayerObjects {
         if !working.omit_text
             && let Some(layer) = &self.text
         {
-            let text = super::text::TextRenderer::new(dpi);
             let stats =
-                text.draw_layer(clip, database, &mut pixmap, layer, text_offset, working)?;
+                text_renderer.draw_layer(clip, database, &mut pixmap, layer, offset, working)?;
             working.cached_text_objects += stats.cached;
             working.font_text_objects += stats.drawn - stats.cached;
             working.substituted_font |= stats.substituted_font;
@@ -187,64 +200,190 @@ impl LayerObjects {
                 }
             }
         }
-        RasterImage::from_pixels(width, height, PixelFormat::Rgba8, pixels)
+        let mut image = RasterImage::from_pixels(width, height, PixelFormat::Rgba8, pixels)?;
+        apply_stream_expression(database, self.id, &mut image)?;
+        Ok(image)
     }
 }
 
-// On a single-frame balloon, the saved text rectangle is relative to
-// the center of its owning vector, including when a glyph cache is present.
-fn balloon_center(data: &crate::VectorData) -> Option<(i64, i64)> {
-    let mut frames = data.strokes().filter(|s| {
-        s.is_closed()
-            && s.kind() == Some(crate::VectorStrokeKind::Frame)
-            && !super::vector::is_tail(*s)
-    });
-    let frame = frames.next()?;
-    if frames.next().is_some() {
-        return None;
+// Converted line bursts retain the source brush RGB even on a two-ink
+// monochrome vector layer. Reduce the completed fill and strokes together.
+fn apply_stream_expression(database: &Database, id: i64, image: &mut RasterImage) -> Result<()> {
+    if ["StreamLineIndex","LayerType","LayerColorTypeIndex","LayerColorTypeBlackChecked","LayerColorTypeWhiteChecked"]
+        .iter().all(|c|database.schema().has_column("Layer",c))
+        && database.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM Layer WHERE MainId=?1 AND LayerType=0 AND StreamLineIndex>0
+             AND LayerColorTypeIndex=2 AND LayerColorTypeBlackChecked=1 AND LayerColorTypeWhiteChecked=1)",
+            [id],|row|row.get::<_,bool>(0))?
+    {
+        super::expression::Preview::material_monochrome(128).apply_before_opacity(image);
     }
-    let bounds = frame.bounds()?;
-    Some((
-        (i64::from(bounds.left()) + i64::from(bounds.right())).div_euclid(2),
-        (i64::from(bounds.top()) + i64::from(bounds.bottom())).div_euclid(2),
-    ))
+    Ok(())
 }
 
+// Stream lines can be saved without a fill object or even a FillStyle
+// table. The taper depends only on their brush and StreamLine settings.
+fn stream_taper(database: &Database, layer_id: i64) -> Result<Option<super::vector::Taper>> {
+    let centered = if ["Kind", "BasePointType"]
+        .iter()
+        .all(|name| database.schema().has_column("StreamLine", name))
+    {
+        "CASE WHEN s.Kind=0 AND s.BasePointType=1 AND s.UseIn=1 AND s.UseOut=1 THEN 1 ELSE 0 END"
+    } else {
+        "0"
+    };
+    let hardness = if database.schema().has_column("BrushStyle", "Hardness") {
+        "b.Hardness"
+    } else {
+        "NULL"
+    };
+    Ok(
+        if database.schema().has_column("Layer", "StreamLineIndex")
+            && ["MainId", "CanvasId", "AntiAlias"]
+                .iter()
+                .all(|c| database.schema().has_column("BrushStyle", c))
+            && [
+                "LayerId",
+                "BrushStyleIndex",
+                "InOutType",
+                "UseIn",
+                "UseOut",
+                "InRatio",
+                "OutRatio",
+                "CanvasId",
+            ]
+            .iter()
+            .all(|c| database.schema().has_column("StreamLine", c))
+        {
+            database.connection().query_row(
+                &format!("SELECT CASE WHEN s.UseIn=1 THEN s.InRatio ELSE 0 END,
+                        CASE WHEN s.UseOut=1 THEN s.OutRatio ELSE 0 END, {hardness}, {centered}
+                 FROM StreamLine s JOIN BrushStyle b ON b.CanvasId=s.CanvasId AND b.MainId=s.BrushStyleIndex
+                 WHERE s.LayerId=?1 AND EXISTS(SELECT 1 FROM Layer WHERE MainId=?1 AND StreamLineIndex>0) AND s.InOutType=1 AND b.AntiAlias=0
+                 AND (s.UseIn=1 OR s.UseOut=1)
+                 AND (s.UseIn=0 OR (s.UseIn=1 AND s.InRatio>0 AND s.InRatio<=1))
+                 AND (s.UseOut=0 OR (s.UseOut=1 AND s.OutRatio>0 AND s.OutRatio<=1))"),
+                [layer_id],
+                |r| Ok(super::vector::Taper {
+                    centered: r.get(3)?,
+                    ratios: [r.get(0)?, r.get(1)?],
+                    hardness: r.get::<_, Option<f32>>(2)?.unwrap_or(1.),
+                }),
+            ).optional()?
+        } else {
+            None
+        },
+    )
+}
+
+// A single frame provides the origin for center-relative text rectangles.
 // Only the observed solid brush and hard-edged fill were measured.
-fn solid_frame_pen(
+pub(super) fn solid_frame_pen(
     database: &Database,
     key: (i64, u32, u32),
 ) -> Result<Option<super::balloon::Pen>> {
     let flat = if database.schema().has_column("BrushStyle", "ThicknessBase") {
-        "COALESCE(b.StyleFlag=118856 AND b.ThicknessBase=0.5,0)"
+        "COALESCE(b.StyleFlag IN (118856,119368,120392) AND b.ThicknessBase=0.5,0)"
+    } else {
+        "0"
+    };
+    let round = if database.schema().has_column("BrushStyle", "ThicknessBase") {
+        "b.StyleFlag=114696 AND b.ThicknessBase BETWEEN 0.99 AND 1"
     } else {
         "0"
     };
     let dynamics = if database.schema().has_column("BrushStyle", "SizeEffector") {
-        "CASE WHEN length(b.SizeEffector)=32 THEN b.SizeEffector END"
+        "CASE WHEN length(b.SizeEffector) IN (12,16,32,36) OR (b.StyleFlag=49152 AND length(b.SizeEffector)=20) THEN b.SizeEffector END"
     } else {
         "NULL"
     };
-    let sql=format!("SELECT b.AntiAlias, {flat}, {dynamics} FROM BrushStyle b JOIN FillStyle f ON f.CanvasId=b.CanvasId
+    let rotation = if database.schema().has_column("BrushStyle", "RotationBase") {
+        "COALESCE(b.RotationBase,0)"
+    } else {
+        "0"
+    };
+    let sql=format!("SELECT b.AntiAlias, {flat}, {dynamics}, b.StyleFlag, {rotation} FROM BrushStyle b JOIN FillStyle f ON f.CanvasId=b.CanvasId
          WHERE b.CanvasId=?1 AND b.MainId=?2 AND f.MainId=?3
-         AND b.StyleFlag IN (49152,114688,116224,118856) AND f.AntiAlias=0 AND b.AntiAlias BETWEEN 0 AND 3");
-    Ok(database
+         AND (b.StyleFlag IN (49152,114688,116224,118856,119368,120392) OR ({round})) AND f.AntiAlias=0 AND b.AntiAlias BETWEEN 0 AND 3");
+    let Some((aa, flat, bytes, flags, degrees)) = database
         .connection()
         .query_row(&sql, key, |r| {
-            let flat = r.get(1)?;
-            Ok(super::balloon::Pen {
-                aa: r.get(0)?,
-                flat,
-                dynamics: if flat {
-                    r.get::<_, Option<Vec<u8>>>(2)?
-                        .as_deref()
-                        .and_then(super::balloon::SizeCurve::read)
-                } else {
-                    None
-                },
-            })
+            Ok((
+                r.get(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
         })
-        .optional()?)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let bytes = bytes.as_deref().unwrap_or_default();
+    use super::balloon::SizeCurve;
+    let velocity = if flat { SizeCurve::read(bytes) } else { None };
+    // This flat nib stores a secondary speed graph alongside the primary
+    // pressure response. Use the first graph for the contour width.
+    let source = if flat {
+        if matches!((flags, bytes.len()), (119368 | 120392, 36) | (118856, 32))
+            && velocity.is_some()
+        {
+            Some((
+                f32::from_be_bytes(bytes[4..8].try_into().unwrap()),
+                u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
+            ))
+        } else {
+            None
+        }
+    } else {
+        SizeCurve::pressure_source(bytes)
+    };
+    let mut dynamics = if let Some((floor, graph)) = source
+        && [
+            "CanvasId",
+            "MainId",
+            "ControlNumber",
+            "ControlDataSize",
+            "ControlPoints",
+        ]
+        .iter()
+        .all(|c| database.schema().has_column("BrushEffectorGraphData", c))
+    {
+        database.connection().query_row(
+            "SELECT ControlPoints FROM BrushEffectorGraphData WHERE CanvasId=?1 AND MainId=?2 AND ControlDataSize=16 AND ControlNumber=?3 AND length(ControlPoints)=16*?3",
+            (key.0, graph, if bytes.len()==20 {2} else {3}),
+            |r| r.get::<_, Vec<u8>>(0),
+        ).optional()?.and_then(|points| SizeCurve::pressure_graph(floor, &points, flat, !flat && matches!(bytes.len(),16|20))).or(velocity)
+    } else {
+        velocity
+    };
+    // The two-graph flat pen uses the local pressure width at a
+    // pointed join. The extended style has another graph and does
+    // not share this response.
+    let pressure_tip = flat && flags == 118856 && bytes.len() == 32;
+    if pressure_tip
+        && aa == 1
+        && let Some(SizeCurve::Pressure { speed_limit, .. }) = &mut dynamics
+    {
+        let graph = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let floor = f32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        *speed_limit=database.connection().query_row(
+            "SELECT ControlPoints FROM BrushEffectorGraphData WHERE CanvasId=?1 AND MainId=?2 AND ControlDataSize=16 AND ControlNumber=4 AND length(ControlPoints)=64",
+            (key.0,graph), |r|r.get::<_,Vec<u8>>(0),
+        ).optional()?.and_then(|points|super::balloon::SpeedLimit::read(floor,&points));
+    }
+    Ok(Some(super::balloon::Pen {
+        aa,
+        flat,
+        angle: if flat && degrees.is_finite() {
+            ((degrees % 180.).to_radians()) as f32
+        } else {
+            0.
+        },
+        dynamics,
+        pressure_tip,
+    }))
 }
 
 // The fill paired with a stream-line stroke list has no pen radius.
@@ -304,6 +443,128 @@ fn draw_stream_fill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_brush_color_is_reduced_only_for_monochrome_vectors() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE Layer(MainId, LayerType, StreamLineIndex, LayerColorTypeIndex, LayerColorTypeBlackChecked, LayerColorTypeWhiteChecked);
+            INSERT INTO Layer VALUES(1,0,5,1,1,1),(2,0,0,2,1,1),(3,0,6,2,1,1);").unwrap();
+        let db = Database::from_connection(c).unwrap();
+        let pixels = vec![250, 248, 241, 255, 32, 34, 35, 255];
+        let mut image = RasterImage::from_pixels(2, 1, PixelFormat::Rgba8, pixels.clone()).unwrap();
+        for id in [1, 2] {
+            apply_stream_expression(&db, id, &mut image).unwrap();
+            assert_eq!(image.pixels(), pixels);
+        }
+        apply_stream_expression(&db, 3, &mut image).unwrap();
+        assert_eq!(image.pixels(), [255, 255, 255, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn brush_only_stream_preserves_the_leading_taper() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE Layer(MainId,StreamLineIndex);
+            CREATE TABLE BrushStyle(MainId,CanvasId,AntiAlias);
+            CREATE TABLE StreamLine(CanvasId,LayerId,BrushStyleIndex,InOutType,UseIn,UseOut,InRatio,OutRatio);
+            INSERT INTO Layer VALUES(8,1),(9,0);
+            INSERT INTO BrushStyle VALUES(2,1,0);
+            INSERT INTO StreamLine VALUES(1,8,2,1,1,0,1.0,0.3),(1,9,2,1,1,0,1.0,0.3);").unwrap();
+        let db = Database::from_connection(c).unwrap();
+        assert_eq!(stream_taper(&db, 8).unwrap().unwrap().ratios, [1., 0.]);
+        assert_eq!(stream_taper(&db, 9).unwrap(), None);
+    }
+
+    #[test]
+    fn only_two_sided_parallel_streams_use_the_center_anchors() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE Layer(MainId,StreamLineIndex);
+            CREATE TABLE BrushStyle(MainId,CanvasId,AntiAlias);
+            CREATE TABLE StreamLine(CanvasId,LayerId,BrushStyleIndex,InOutType,UseIn,UseOut,InRatio,OutRatio,Kind,BasePointType);
+            INSERT INTO Layer VALUES(1,1),(2,2),(3,3);
+            INSERT INTO BrushStyle VALUES(4,1,0);
+            INSERT INTO StreamLine VALUES
+            (1,1,4,1,1,1,0.3,0.4,0,1),
+            (1,2,4,1,1,1,0.3,0.4,1,1),
+            (1,3,4,1,1,0,0.3,0.4,0,1);").unwrap();
+        let db = Database::from_connection(c).unwrap();
+        for id in 1..=3 {
+            assert_eq!(stream_taper(&db, id).unwrap().unwrap().centered, id == 1);
+        }
+    }
+
+    #[test]
+    fn flat_pens_resolve_the_primary_graph_in_their_canvas() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE BrushStyle (CanvasId,MainId,StyleFlag,AntiAlias,ThicknessBase,SizeEffector);
+             CREATE TABLE FillStyle (CanvasId,MainId,AntiAlias);
+             CREATE TABLE BrushEffectorGraphData(CanvasId,MainId,ControlNumber,ControlDataSize,ControlPoints);
+             INSERT INTO BrushStyle VALUES(1,1,120392,1,0.5,x'000000F13F000000000000093F8000000000000A3E8000003F0000003F8000000000000B');
+             INSERT INTO FillStyle VALUES (1,2,0);"
+        ).unwrap();
+        let points: Vec<_> = [0., 0., 0.25, 0.75, 1., 1.]
+            .into_iter()
+            .flat_map(f64::to_be_bytes)
+            .collect();
+        c.execute(
+            "INSERT INTO BrushEffectorGraphData VALUES(1,9,3,16,?1)",
+            [points],
+        )
+        .unwrap();
+        let db = Database::from_connection(c).unwrap();
+        for (style, size) in [(119368, 36), (120392, 36), (118856, 32)] {
+            db.connection()
+                .execute(
+                    "UPDATE BrushStyle SET StyleFlag=?1,SizeEffector=substr(SizeEffector,1,?2)",
+                    [style, size],
+                )
+                .unwrap();
+            let pen = solid_frame_pen(&db, (1, 1, 2)).unwrap().unwrap();
+            assert!(matches!(
+                pen.dynamics,
+                Some(crate::render::balloon::SizeCurve::Pressure {
+                    flat: true,
+                    floor: 0.5,
+                    control: [0.25, 0.75],
+                    speed_taper: false,
+                    speed_limit: None,
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn half_thickness_pen_with_spacing_flags_keeps_its_flat_nib() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE BrushStyle (CanvasId, MainId, StyleFlag, AntiAlias, ThicknessBase);
+             CREATE TABLE FillStyle (CanvasId, MainId, AntiAlias);
+             INSERT INTO BrushStyle VALUES (1,2,120392,1,0.5);
+             INSERT INTO FillStyle VALUES (1,3,0);",
+            )
+            .unwrap();
+        let db = Database::from_connection(connection).unwrap();
+        let pen = solid_frame_pen(&db, (1, 2, 3)).unwrap().unwrap();
+        assert!(pen.flat);
+        assert_eq!(pen.aa, 1);
+        assert_eq!(pen.angle, 0.);
+    }
+
+    #[test]
+    fn only_flat_pens_apply_the_saved_nib_rotation() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE BrushStyle (CanvasId, MainId, StyleFlag, AntiAlias, ThicknessBase, RotationBase);
+             CREATE TABLE FillStyle (CanvasId, MainId, AntiAlias);
+             INSERT INTO BrushStyle VALUES (1,1,118856,1,0.5,225),(1,2,118856,1,1,30);
+             INSERT INTO FillStyle VALUES (1,3,0);"
+        ).unwrap();
+        let db = Database::from_connection(connection).unwrap();
+        let pen = |id| solid_frame_pen(&db, (1, id, 3)).unwrap().unwrap();
+        assert_eq!(pen(1).angle, std::f32::consts::FRAC_PI_4);
+        assert_eq!(pen(2).angle, 0.);
+    }
 
     #[test]
     fn frame_pen_requires_matching_canvas_and_solid_styles() {

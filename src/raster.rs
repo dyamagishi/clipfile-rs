@@ -3251,7 +3251,12 @@ impl<R: Read + Seek> ClipFile<R> {
         database: &Database,
         source: &RasterSource,
     ) -> Result<RasterImage> {
-        self.decode_offscreen(database, source.attributes(), source.external_identifier())
+        self.decode_offscreen(
+            database,
+            source.attributes(),
+            source.external_identifier(),
+            None,
+        )
     }
 
     #[cfg(feature = "render")]
@@ -3309,7 +3314,7 @@ impl<R: Read + Seek> ClipFile<R> {
                 limit: max_working_bytes,
             });
         }
-        let image = self.decode_offscreen(database, &attributes, Some(&identifier))?;
+        let image = self.decode_offscreen(database, &attributes, Some(&identifier), None)?;
         let pixel_size = image.format().bytes_per_pixel() as usize;
         let has_ink = image
             .pixels()
@@ -3318,11 +3323,30 @@ impl<R: Read + Seek> ClipFile<R> {
         Ok((image.data_state() == RasterDataState::Present && has_ink).then_some(image))
     }
 
+    /// For local composition only. Missing tiles have zero coverage and
+    /// cannot affect neighboring pixels in this path.
+    #[cfg(feature = "render")]
+    pub(crate) fn decode_sparse_leaf(
+        &mut self,
+        database: &Database,
+        source: &RasterSource,
+    ) -> Result<(RasterImage, (u32, u32))> {
+        let mut offset = (0, 0);
+        let image = self.decode_offscreen(
+            database,
+            source.attributes(),
+            source.external_identifier(),
+            Some(&mut offset),
+        )?;
+        Ok((image, offset))
+    }
+
     fn decode_offscreen(
         &mut self,
         database: &Database,
         attributes: &OffscreenAttributes,
         external_identifier: Option<&[u8]>,
+        crop: Option<&mut (u32, u32)>,
     ) -> Result<RasterImage> {
         validate_dimensions(attributes, self.limits.max_canvas_dimension())?;
         let format = pixel_format(attributes.packing())?;
@@ -3343,17 +3367,21 @@ impl<R: Read + Seek> ClipFile<R> {
         } else {
             u8::MAX
         };
-        let mut image = RasterImage {
-            width: attributes.bitmap_width(),
-            height: attributes.bitmap_height(),
-            format,
-            state: RasterDataState::MissingReference,
-            pixels: vec![fill; usize::try_from(allocation).map_err(|_| Error::OffsetOverflow)?],
+        let blank = |width: u32, height: u32| -> Result<RasterImage> {
+            let allocation = u64::from(width) * u64::from(height) * format.bytes_per_pixel();
+            Ok(RasterImage {
+                width,
+                height,
+                format,
+                state: RasterDataState::MissingReference,
+                pixels: vec![fill; usize::try_from(allocation).map_err(|_| Error::OffsetOverflow)?],
+            })
         };
         let Some(identifier) = external_identifier else {
-            return Ok(image);
+            return blank(attributes.bitmap_width(), attributes.bitmap_height());
         };
         let Some(record) = database.external_chunk(identifier)? else {
+            let mut image = blank(attributes.bitmap_width(), attributes.bitmap_height())?;
             image.state = RasterDataState::MissingExternalChunk;
             return Ok(image);
         };
@@ -3386,6 +3414,40 @@ impl<R: Read + Seek> ClipFile<R> {
                 ),
             });
         }
+        let (mut width, mut height) = (attributes.bitmap_width(), attributes.bitmap_height());
+        let (bw, bh) = (
+            attributes.packing().block_width(),
+            attributes.packing().block_height(),
+        );
+        let mut origin = (0, 0);
+        if let Some(offset) = crop
+            && fill == 0
+            && attributes.block_grid_width() == width.div_ceil(bw)
+            && attributes.block_grid_height() == height.div_ceil(bh)
+        {
+            let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+            for block in blocks.blocks() {
+                if block.payload().is_none() || u64::from(block.index()) >= expected_blocks {
+                    continue;
+                }
+                let x = block.index() % attributes.block_grid_width() * bw;
+                let y = block.index() / attributes.block_grid_width() * bh;
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x.saturating_add(bw).min(width));
+                bottom = bottom.max(y.saturating_add(bh).min(height));
+            }
+            if right > left && bottom > top {
+                origin = (left, top);
+                width = right - left;
+                height = bottom - top;
+            } else {
+                width = 1;
+                height = 1;
+            }
+            *offset = origin;
+        }
+        let mut image = blank(width, height)?;
         let mut seen = vec![false; blocks.blocks().len()];
         for block in blocks.blocks() {
             let index = usize::try_from(block.index()).map_err(|_| Error::OffsetOverflow)?;
@@ -3401,7 +3463,7 @@ impl<R: Read + Seek> ClipFile<R> {
             }
             *slot = true;
             if let Some(tile) = self.decode_tile(block)? {
-                copy_tile(&mut image, attributes, &tile)?;
+                copy_tile_at(&mut image, attributes, &tile, origin)?;
             }
         }
         image.state = RasterDataState::Present;
@@ -3624,6 +3686,15 @@ fn copy_tile(
     attributes: &OffscreenAttributes,
     tile: &DecodedTile,
 ) -> Result<()> {
+    copy_tile_at(image, attributes, tile, (0, 0))
+}
+
+fn copy_tile_at(
+    image: &mut RasterImage,
+    attributes: &OffscreenAttributes,
+    tile: &DecodedTile,
+    offset: (u32, u32),
+) -> Result<()> {
     let packing = attributes.packing();
     let parameters = tile.parameters();
     let channels = packing
@@ -3653,9 +3724,11 @@ fn copy_tile(
     let tile_y = tile.index() / grid_width;
     let origin_x = tile_x
         .checked_mul(parameters.width())
+        .and_then(|v| v.checked_sub(offset.0))
         .ok_or(Error::OffsetOverflow)?;
     let origin_y = tile_y
         .checked_mul(parameters.height())
+        .and_then(|v| v.checked_sub(offset.1))
         .ok_or(Error::OffsetOverflow)?;
     let copy_width = parameters.width().min(image.width.saturating_sub(origin_x));
     let copy_height = parameters

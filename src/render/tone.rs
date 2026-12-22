@@ -96,6 +96,14 @@ fn basis(pitch: f64, diagonal: bool) -> (i32, i32) {
     }
 }
 
+// In diagonal line screens the perpendicular phase spans a full
+// period over two projected components. A quarter turn exchanges axes.
+fn stripe_threshold(x: i64, y: i64, component: i64, cross: bool) -> i32 {
+    let phase = if cross { x + y } else { y - x };
+    let distance = (phase.rem_euclid(2 * component) - component).abs();
+    4096 - ((distance * 4096 + component / 2) / component) as i32
+}
+
 fn print_screen(component: i32, working: &mut WorkingSet) -> Result<Vec<i32>> {
     let period = 2 * component;
     working.charge((period * period) as u64 * size_of::<i32>() as u64)?;
@@ -331,7 +339,10 @@ pub(super) fn apply_screen(
         noise::apply(image, effect, offset);
         return Ok(());
     }
-    if effect.dot_shape_raw() != 1 || !effect.angle_raw().is_multiple_of(45) {
+    let stripe = effect.dot_shape_raw() == 4
+        && effect.angle_raw() % 90 == 45
+        && effect.screen_pitch() >= 21.;
+    if !stripe && (effect.dot_shape_raw() != 1 || !effect.angle_raw().is_multiple_of(45)) {
         rotated::apply(image, effect, offset);
         return Ok(());
     }
@@ -339,7 +350,9 @@ pub(super) fn apply_screen(
     let use_print_screen = bx == by && bx > MAX_SMALL_COMPONENT;
     let small;
     let large;
-    let (thresholds, period): (&[i32], usize) = if use_print_screen {
+    let (thresholds, period): (&[i32], usize) = if stripe {
+        (&[], (2 * bx) as usize)
+    } else if use_print_screen {
         large = print_screen(bx, working)?;
         (&large, (2 * bx) as usize)
     } else {
@@ -356,7 +369,16 @@ pub(super) fn apply_screen(
         }
         let x = (ox + index % width % period) % period;
         let y = (oy + index / width % period) % period;
-        let threshold = thresholds[y * period + x];
+        let threshold = if stripe {
+            stripe_threshold(
+                x as i64,
+                y as i64,
+                i64::from(bx),
+                effect.angle_raw() % 180 >= 90,
+            )
+        } else {
+            thresholds[y * period + x]
+        };
         let (gray, alpha_gray) = if gray_cache {
             gray_words(pixel.r, pixel.a)
         } else {
@@ -380,6 +402,18 @@ pub(super) fn apply_screen(
 #[cfg(test)]
 mod tests {
     use super::small_screen;
+    #[test]
+    fn diagonal_stripes_repeat_and_turn_at_a_quarter_rotation() {
+        let sample = |x, y| super::stripe_threshold(x, y, 15, false);
+        assert_eq!(sample(0, 0), 0);
+        assert_eq!(sample(0, 15), 4096);
+        for x in -32..32 {
+            assert_eq!(sample(x, 7), sample(x + 30, 7));
+            assert_eq!(sample(x, 7), sample(x + 1, 8));
+            assert_eq!(sample(x, 7), super::stripe_threshold(-x, 7, 15, true));
+        }
+    }
+
     #[test]
     fn gray_cache_quantizes_ink_before_alpha() {
         let (gray, visibility) = super::gray_words(27, 58);

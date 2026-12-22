@@ -308,6 +308,20 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_print_stripes_interleave_edges_in_scan_order() {
+        let (points, coords, count) = cell(7, 7, 4);
+        let density = |xy| {
+            let index = coords[..count].iter().position(|&p| p == xy).unwrap();
+            points[index].word
+        };
+        // First pair of edges at y - x = 6 and 8 around the center line.
+        // On the second row the left edge precedes the right edge.
+        assert!(density([-3, 3]) < density([-4, 4]));
+        assert!(density([-4, 4]) < density([-2, 4]));
+        assert!(density([-2, 4]) < density([-3, 5]));
+    }
+
+    #[test]
     fn diagonal_print_shapes_cover_four_cells_per_screen() {
         // 600 dpi / 60 lpi projected onto the diagonal rounds to (7,7).
         // The two-by-two ordered dither spans a 28 pixel axis period.

@@ -112,6 +112,17 @@ pub(super) fn continuous_gray(image: &mut RasterImage) {
 }
 
 impl Preview {
+    // Applied only to a newly sampled original. Stored material rasters
+    // already have the expression-color conversion baked in.
+    pub(super) fn material_monochrome(image_threshold: u8) -> Self {
+        Self {
+            black: true,
+            white: true,
+            thresholds: Some((image_threshold, 128)),
+            reflect_opacity: true,
+        }
+    }
+
     pub(super) fn default_both_inks(self) -> bool {
         self.black
             && self.white
@@ -190,6 +201,17 @@ mod tests {
         quantize_edge(&mut input);
         assert_eq!(input.pixels()[3], 0);
         assert_eq!(input.pixels()[7], 255);
+    }
+
+    #[test]
+    fn material_image_cutoff_does_not_shift_the_alpha_cutoff() {
+        let light = Preview::material_monochrome(127);
+        assert_eq!(light.gray_alpha(127, 128), (255, 255));
+        assert_eq!(light.gray_alpha(127, 127), (255, 0));
+        assert_eq!(
+            Preview::material_monochrome(128).gray_alpha(127, 128),
+            (0, 255)
+        );
     }
 
     #[test]

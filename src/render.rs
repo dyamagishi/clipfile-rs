@@ -8,6 +8,7 @@ mod edge;
 mod effect_tests;
 mod expression;
 mod fill_tone;
+mod frame;
 mod gradient;
 mod line;
 mod material_line;
@@ -81,6 +82,9 @@ pub struct RenderReport {
     pub font_text_objects: usize,
     /// Whether any of those objects required a replacement glyph font.
     pub substituted_font: bool,
+    /// Editable object or material layers drawn from a derived layer raster.
+    /// Excludes original raster layers, masks, and per-object glyph rasters.
+    pub cached_object_layers: usize,
 }
 
 /// A reconstructed canvas and its resource report.
@@ -101,6 +105,7 @@ struct WorkingSet {
     cached_text_objects: usize,
     font_text_objects: usize,
     substituted_font: bool,
+    cached_object_layers: usize,
     current: u64,
     peak: u64,
     limit: u64,
@@ -122,6 +127,52 @@ struct SparseLineTiles {
 }
 
 impl Mask {
+    // Preserve canvas coordinates for the screen phase, even when only a
+    // small masked region needs an intermediate image.
+    fn region(&self, canvas: (u32, u32)) -> ((i64, i64), (u32, u32)) {
+        if self.outside != 0 {
+            return ((0, 0), canvas);
+        }
+        let (mut l, mut t, mut r, mut b) = (canvas.0 as i64, canvas.1 as i64, 0, 0);
+        for (row, pixels) in self
+            .image
+            .pixels()
+            .chunks_exact(self.image.width() as usize)
+            .enumerate()
+        {
+            let y = self.offset.1.saturating_add(row as i64);
+            if !(0..canvas.1 as i64).contains(&y) {
+                continue;
+            }
+            let (blocks, tail) = pixels.as_chunks::<32>();
+            let start = blocks
+                .iter()
+                .position(|chunk| *chunk != [0; 32])
+                .unwrap_or(blocks.len());
+            if start == blocks.len() && tail.iter().all(|v| *v == 0) {
+                continue;
+            }
+            let end = if tail.iter().any(|v| *v != 0) {
+                pixels.len()
+            } else {
+                32 * (blocks.iter().rposition(|chunk| *chunk != [0; 32]).unwrap() + 1)
+            };
+            l = l.min(self.offset.0.saturating_add((start * 32) as i64).max(0));
+            r = r.max(
+                self.offset
+                    .0
+                    .saturating_add(end as i64)
+                    .min(canvas.0 as i64),
+            );
+            t = t.min(y);
+            b = y + 1;
+        }
+        if l >= r || t >= b {
+            return ((0, 0), (1, 1));
+        }
+        ((l, t), ((r - l) as u32, (b - t) as u32))
+    }
+
     /// Convert the masked source alpha to a byte before evaluating an
     /// effect. The caller must skip the output mask after this operation.
     fn apply_to_source(&self, image: &mut RasterImage, origin: (i64, i64)) {
@@ -564,11 +615,14 @@ impl<R: Read + Seek> ClipFile<R> {
             || !database
                 .schema()
                 .has_column("Canvas", "CanvasDefaultColorTypeIndex")
-            || database.connection().query_row(
-                "SELECT CanvasDefaultColorTypeIndex FROM Canvas WHERE MainId=?1",
-                [canvas_id],
-                |r| r.get::<_, Option<i64>>(0),
-            )? != Some(1)
+            || !matches!(
+                database.connection().query_row(
+                    "SELECT CanvasDefaultColorTypeIndex FROM Canvas WHERE MainId=?1",
+                    [canvas_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )?,
+                Some(1 | 2)
+            )
         {
             require_neutral(
                 database,
@@ -667,6 +721,7 @@ impl<R: Read + Seek> ClipFile<R> {
                 cached_text_objects: working.cached_text_objects,
                 font_text_objects: working.font_text_objects,
                 substituted_font: working.substituted_font,
+                cached_object_layers: working.cached_object_layers,
             },
         })
     }
@@ -771,7 +826,7 @@ impl<R: Read + Seek> ClipFile<R> {
                         .calibrated_standard_water()
                         .or(effects.calibrated_vivid_water())
                 });
-                let base_tone = base_effects.and_then(|effects| {
+                let base_tone = base_effects.as_ref().and_then(|effects| {
                     effects.calibrated_tone().or_else(|| {
                         if effect_pair {
                             effects.calibrated_line_tone().map(|(_, tone)| tone)
@@ -1077,7 +1132,32 @@ impl<R: Read + Seek> ClipFile<R> {
                         );
                     }
                 }
-                if !raster_stack && let Some(effect) = base_tone.or(clipped_tone) {
+                // An untoned material can take a screened gradient and
+                // additional ordinary rasters. Each companion is composited
+                // against the same locked base alpha, in sibling order.
+                let mut material_stack = clipped_tone.is_some()
+                    && base_tone.is_none()
+                    && base.kind().raw() == 2
+                    && base.opacity() == 256
+                    && base.visibility_flags() == 3
+                    && base.blend_mode().raw() == 0
+                    && is_image_material(database, base)?;
+                if material_stack {
+                    for layer in children[index + 1..end]
+                        .iter()
+                        .filter_map(|&id| document.layer(id))
+                        .filter(|l| l.is_visible())
+                    {
+                        if !print_companion(database, layer, self.limits())? {
+                            material_stack = false;
+                            break;
+                        }
+                    }
+                }
+                if !raster_stack
+                    && !material_stack
+                    && let Some(effect) = base_tone.or(clipped_tone)
+                {
                     if visible_clip_count != 1 {
                         return unsupported(
                             Some(base.id()),
@@ -1090,24 +1170,76 @@ impl<R: Read + Seek> ClipFile<R> {
                     } else {
                         (clip, base)
                     };
-                    if tone_layer.is_folder()
-                        || tone_layer.kind().raw() != 1
-                        || tone_layer.visibility_flags() & 2 != 0
-                        || tone_layer.blend_mode().raw() != 0
-                        || effect.stored_resolution() != 72.0
-                        || effect.dot_position() != [0.0; 2]
-                        || database
+                    // The full-opacity print screen is generated before
+                    // the single clipped raster is composited into the base.
+                    let print_base = base_tone.is_some()
+                        && !base.is_folder()
+                        && (base.kind().raw() == 2
+                            || base.kind().raw() == 3
+                                && base.blend_mode().raw() == 0
+                                && effect.dot_shape_raw() == 1
+                                && effect.color_source_raw() == 0)
+                        && base.opacity() == 256
+                        && matches!(base.blend_mode().raw(), 0 | 2)
+                        && base.visibility_flags() == 3
+                        && database
+                            .layer_effects(base.id(), self.limits())?
+                            .is_some_and(|fx| fx.print_tone().is_some())
+                        && print_companion(database, companion, self.limits())?;
+                    let legacy_material_base = base_tone.is_some()
+                        && !base.is_folder()
+                        && base.kind().raw() == 0
+                        && base.visibility_flags() == 1
+                        && base.opacity() == 256
+                        && base.blend_mode().raw() == 0
+                        && is_image_material(database, base)?
+                        && base_effects.is_some_and(|fx| {
+                            fx.legacy_print_trailer() && fx.print_tone().is_some()
+                        })
+                        && plain_raster_clipping_companion(database, companion, self.limits())?;
+                    let legacy_clip = tone_layer.is_clipped()
+                        && tone_layer.kind().raw() == 1
+                        && matches!(tone_layer.blend_mode().raw(), 0 | 2)
+                        && tone_layer.visibility_flags() == 1
+                        && database
                             .layer_effects(tone_layer.id(), self.limits())?
-                            .and_then(|effects| effects.tone_opacity_reflection_raw())
-                            != Some(1)
-                        || database
-                            .layer_effects(tone_layer.id(), self.limits())?
-                            .and_then(|effects| effects.tone_posterization_enabled_raw())
-                            != Some(0)
-                        || (tone_layer.is_clipped()
-                            && database.layer_color_effect(tone_layer.id())?.is_some()
-                            && (tone_layer.opacity() != 255 || companion.opacity() != 256))
-                        || !plain_raster_clipping_companion(database, companion, self.limits())?
+                            .is_some_and(|fx| {
+                                fx.legacy_print_trailer() && fx.print_tone().is_some()
+                            })
+                        && (plain_raster_clipping_companion(database, companion, self.limits())?
+                            || (companion.kind().raw() == 1
+                                && companion.opacity() == 256
+                                && companion.visibility_flags() == 1
+                                && companion.blend_mode().raw() == 0
+                                && database.layer_color_effect(companion.id())?.is_none()
+                                && database
+                                    .layer_effects(companion.id(), self.limits())?
+                                    .is_some_and(|fx| fx.legacy_simple_edge().is_some())));
+                    if !print_base
+                        && !legacy_material_base
+                        && !legacy_clip
+                        && (tone_layer.is_folder()
+                            || tone_layer.kind().raw() != 1
+                            || tone_layer.visibility_flags() & 2 != 0
+                            || tone_layer.blend_mode().raw() != 0
+                            || effect.stored_resolution() != 72.0
+                            || effect.dot_position() != [0.0; 2]
+                            || database
+                                .layer_effects(tone_layer.id(), self.limits())?
+                                .and_then(|effects| effects.tone_opacity_reflection_raw())
+                                != Some(1)
+                            || database
+                                .layer_effects(tone_layer.id(), self.limits())?
+                                .and_then(|effects| effects.tone_posterization_enabled_raw())
+                                != Some(0)
+                            || (tone_layer.is_clipped()
+                                && database.layer_color_effect(tone_layer.id())?.is_some()
+                                && (tone_layer.opacity() != 255 || companion.opacity() != 256))
+                            || !plain_raster_clipping_companion(
+                                database,
+                                companion,
+                                self.limits(),
+                            )?)
                     {
                         return unsupported(
                             Some(tone_layer.id()),
@@ -1272,39 +1404,137 @@ impl<R: Read + Seek> ClipFile<R> {
             return Ok(());
         }
         if layer.kind().raw() == 1584 {
-            let source = paper_color(database, layer)?;
+            let source = paper_color(database, layer, working.selected_state)?;
             for destination in target.as_chunks_mut::<4>().0 {
                 normal_over(destination, source);
             }
             *count += 1;
             return Ok(());
         }
-        let mask = if layer.visibility_flags() & 2 != 0 {
+        let mut borders = Vec::new();
+        // Turning off clipping keeps an explicitly linked vector border.
+        // A disabled bitmap mask alone requires no vector data.
+        let mask = if frame_folder(layer) {
+            let enabled = layer.visibility_flags() & 2 != 0;
+            let linked = !enabled
+                && database
+                    .schema()
+                    .has_column("Layer", "VectorNormalBalloonIndex")
+                && database.connection().query_row(
+                    "SELECT coalesce(VectorNormalBalloonIndex,0)>0 FROM Layer WHERE MainId=?1",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            if enabled || linked {
+                if !matches!(mode, 0 | 30) {
+                    return unsupported(Some(*id), "unsupported frame folder blend");
+                }
+                self.frame_mask(database, layer, dimensions, working, &mut borders)?
+            } else {
+                None
+            }
+        } else if layer.visibility_flags() & 2 != 0 {
             Some(self.render_mask(database, layer, working)?)
         } else {
             None
         };
-        let stream = layer.kind().raw() == 2
-            && !layer.is_folder()
-            && database.schema().has_column("Layer", "StreamLineIndex")
+        let stream = is_stream_line(database, layer)?;
+        let unmasked_fill = fill_tone::unmasked(database, layer)?;
+        // An object with an attached mask also uses kind 2. Its
+        // renderer tag distinguishes editable lettering from a fill.
+        let masked_text = layer.kind().raw() == 2
+            && database
+                .schema()
+                .has_column("Layer", "DrawToRenderOffscreenType")
             && database.connection().query_row(
-                "SELECT coalesce(StreamLineIndex,0)>0 FROM Layer WHERE MainId=?1",
+                "SELECT coalesce(DrawToRenderOffscreenType,0)=40 FROM Layer WHERE MainId=?1",
                 [id],
                 |r| r.get::<_, bool>(0),
             )?;
-        if layer.kind().raw() == 2
+        if (layer.kind().raw() == 2 || unmasked_fill)
+            && !masked_text
             && !layer.is_folder()
             && !stream
             && !is_image_material(database, layer)?
         {
-            let effect = database
-                .layer_effects(*id, self.limits())?
-                .and_then(|effects| effects.calibrated_fill_tone())
-                .ok_or_else(|| Error::UnsupportedRender {
-                    layer_id: Some(*id),
-                    reason: "fill tone is not calibrated".to_owned(),
-                })?;
+            let fx = database.layer_effects(*id, self.limits())?;
+            let gradient = fx
+                .as_ref()
+                .and_then(|f| f.print_tone())
+                .filter(|t| t.color_source_raw() != 2);
+            let solid = (unmasked_fill && fx.is_none()
+                || fx.as_ref().is_some_and(|f| f.active() == Some(false)))
+                && fill_tone::calibrated(
+                    database,
+                    layer,
+                    document.canvas(layer.canvas_id()).map(|c| c.resolution()),
+                )?;
+            let plain_ramp = !solid
+                && fx.as_ref().is_some_and(|f| f.active() == Some(false))
+                && database.schema().has_column("Layer", "GradationFillInfo")
+                && database
+                    .schema()
+                    .has_column("Layer", "DrawToRenderOffscreenType");
+            let effect = fx.as_ref().and_then(|f| f.calibrated_fill_tone());
+            if (mask.is_some() || unmasked_fill)
+                && (gradient.is_some() || solid || plain_ramp)
+                && (!clipping_base || gradient.is_some() && layer.opacity() == 256)
+                && (!alpha_lock || gradient.is_some() && mode == 0 && layer.opacity() == 256)
+                && (mode == 0 || mode == 2 && gradient.is_some())
+            {
+                let (origin, size) = mask
+                    .as_ref()
+                    .map_or(((0, 0), dimensions), |m| m.region(dimensions));
+                let pixels = working.canvas(size.0, size.1)?;
+                let bytes = pixels.len() as u64;
+                let mut image =
+                    RasterImage::from_pixels(size.0, size.1, PixelFormat::Rgba8, pixels)?;
+                if !solid {
+                    fill_tone::gradient(
+                        database,
+                        *id,
+                        &mut image,
+                        mask.as_ref(),
+                        origin,
+                        gradient.map(|t| t.linear_noise),
+                    )?;
+                    if let Some(t) = gradient {
+                        tone::apply_screen(&mut image, t, origin, 256, working, false)?;
+                    }
+                } else {
+                    let rgb: Vec<u8> = database.connection().query_row(
+                        "SELECT substr(GradationFillInfo,285,12) FROM Layer WHERE MainId=?1",
+                        [*id],
+                        |r| r.get(0),
+                    )?;
+                    for mut p in image.rgba8_pixels_mut().unwrap() {
+                        p.r = rgb[0];
+                        p.g = rgb[4];
+                        p.b = rgb[8];
+                        p.a = 255;
+                    }
+                }
+                colorize_branch(&mut image, database.layer_color_effect(*id)?);
+                place_normal(
+                    target,
+                    dimensions,
+                    &image,
+                    origin,
+                    opacity,
+                    mask.as_ref(),
+                    mode,
+                    alpha_lock,
+                );
+                working.release(bytes + mask.as_ref().map_or(0, |m| m.charged));
+                *count += 1;
+                return Ok(());
+            }
+            let effect = effect.ok_or_else(|| Error::UnsupportedRender {
+                layer_id: Some(*id),
+                reason: "fill tone is not calibrated".into(),
+            })?;
             let supported_mask = effect.dot_shape_raw() != 7
+                || effect.stored_resolution() >= 600.
                 || mask.as_ref().is_some_and(|mask| {
                     mask.offset == (0, 0)
                         && mask.outside == 255
@@ -1312,7 +1542,11 @@ impl<R: Read + Seek> ClipFile<R> {
                         && mask.image.height() >= dimensions.1
                         && mask.image.pixels().iter().all(|&value| value == 255)
                 });
-            if depth != 0 || clipping_base || alpha_lock || mask.is_none() || !supported_mask {
+            if (depth != 0 && effect.dot_shape_raw() != 1 && effect.stored_resolution() < 600.)
+                || ((clipping_base || alpha_lock) && effect.stored_resolution() < 600.)
+                || mask.is_none() && !unmasked_fill
+                || !supported_mask
+            {
                 return unsupported(
                     Some(*id),
                     "fill tone requires a root-level primitive with a supported mask",
@@ -1320,20 +1554,23 @@ impl<R: Read + Seek> ClipFile<R> {
             }
             // This is an explicitly recognized solid-fill primitive. Do not
             // decode or substitute its default-white render-cache metadata.
-            let pixels = working.canvas(dimensions.0, dimensions.1)?;
+            let (origin, size) = mask
+                .as_ref()
+                .map_or(((0, 0), dimensions), |m| m.region(dimensions));
+            let pixels = working.canvas(size.0, size.1)?;
             let bytes = pixels.len() as u64;
-            let mut image =
-                RasterImage::from_pixels(dimensions.0, dimensions.1, PixelFormat::Rgba8, pixels)?;
-            tone::apply_specified_fill(&mut image, effect);
+            let mut image = RasterImage::from_pixels(size.0, size.1, PixelFormat::Rgba8, pixels)?;
+            tone::apply_specified_fill(&mut image, effect, origin);
+            colorize_branch(&mut image, database.layer_color_effect(*id)?);
             place_normal(
                 target,
                 dimensions,
                 &image,
-                (0, 0),
-                256,
+                origin,
+                opacity,
                 mask.as_ref(),
-                0,
-                false,
+                mode,
+                alpha_lock,
             );
             working.release(bytes);
             if let Some(mask) = mask {
@@ -1407,18 +1644,19 @@ impl<R: Read + Seek> ClipFile<R> {
                 return unsupported(Some(*id), "folder placement is not calibrated");
             }
             match mode {
-                30 if opacity == 256 && mask.is_none() => self.render_children(
-                    database,
-                    document,
-                    tree,
-                    *id,
-                    target,
-                    dimensions,
-                    options,
-                    depth + 1,
-                    working,
-                    count,
-                )?,
+                30 if opacity == 256 && mask.is_none() && borders.is_empty() => self
+                    .render_children(
+                        database,
+                        document,
+                        tree,
+                        *id,
+                        target,
+                        dimensions,
+                        options,
+                        depth + 1,
+                        working,
+                        count,
+                    )?,
                 30 => {
                     let mut group = working.canvas(dimensions.0, dimensions.1)?;
                     group.copy_from_slice(target);
@@ -1434,6 +1672,7 @@ impl<R: Read + Seek> ClipFile<R> {
                         working,
                         count,
                     )?;
+                    paint_frame_borders(&mut group, dimensions, borders, working)?;
                     for (index, (before, after)) in target
                         .as_chunks_mut::<4>()
                         .0
@@ -1457,30 +1696,56 @@ impl<R: Read + Seek> ClipFile<R> {
                     let effects = database.layer_effects(*id, self.limits())?;
                     // Native outside-source probes isolate the folder within
                     // the canvas before evaluating its edge.
-                    let mut group = working.canvas(dimensions.0, dimensions.1)?;
+                    let color = database.layer_color_effect(*id)?;
+                    // A fresh target is already an isolated group. Reuse it
+                    // for plain nested folders instead of retaining one more
+                    // full canvas per level. Effects still get separate storage.
+                    let reuse = working.selected_state
+                        && mode == 0
+                        && !alpha_lock
+                        && opacity == 256
+                        && color.is_none()
+                        && effects.as_ref().is_none_or(|fx| fx.active() == Some(false))
+                        && target
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|p| *p == [255, 255, 255, 0]);
+                    let mut isolated = if reuse {
+                        None
+                    } else {
+                        Some(working.canvas(dimensions.0, dimensions.1)?)
+                    };
+                    let group = isolated.as_deref_mut().unwrap_or(target);
                     self.render_children(
                         database,
                         document,
                         tree,
                         *id,
-                        &mut group,
+                        group,
                         dimensions,
                         options,
                         depth + 1,
                         working,
                         count,
                     )?;
-                    FolderComposite {
-                        id: *id,
-                        effects: effects.as_ref(),
-                        color: database.layer_color_effect(*id)?,
-                        mask: mask.as_ref(),
-                        mask_source: mask.is_some() && masked_image_effect_range(database, *id)?,
-                        mode,
-                        opacity,
-                        alpha_lock,
+                    paint_frame_borders(group, dimensions, borders, working)?;
+                    if let Some(group) = isolated {
+                        FolderComposite {
+                            id: *id,
+                            effects: effects.as_ref(),
+                            color,
+                            mask: mask.as_ref(),
+                            mask_source: mask.is_some()
+                                && masked_image_effect_range(database, *id)?,
+                            mode,
+                            opacity,
+                            alpha_lock,
+                        }
+                        .place(group, target, dimensions, working)?;
+                    } else {
+                        finish_isolated_target(target, dimensions.0, mask.as_ref());
                     }
-                    .place(group, target, dimensions, working)?;
                 }
                 _ => {
                     return unsupported(Some(*id), "folder mode/opacity has not been calibrated");
@@ -1488,16 +1753,31 @@ impl<R: Read + Seek> ClipFile<R> {
             }
         } else {
             let material = is_image_material(database, layer)?;
-            let can_redraw_material = working.selected_state
-                && material
-                && layer.kind().raw() == 0
-                && database
-                    .layer_effects(*id, self.limits())?
-                    .is_none_or(|fx| fx.active() == Some(false))
-                && !default_material_reduction(database, layer)?;
+            let print_material = material
+                && matches!(layer.kind().raw(), 0 | 2)
+                && database.layer_effects(*id, self.limits())?.map_or(
+                    layer.kind().raw() == 2,
+                    |fx| {
+                        fx.print_tone().is_some()
+                            || (layer.kind().raw() == 2 && fx.active() == Some(false))
+                            || (layer.kind().raw() == 0
+                                && fx.legacy_print_trailer()
+                                && fx.calibrated_line().is_some())
+                    },
+                );
+            // A material can request monochrome reduction yet have no
+            // derived pixels. In that case reduce the original even when
+            // other layers in this render are allowed to use caches.
+            let can_redraw_material = working.selected_state && print_material
+                || working.selected_state
+                    && material
+                    && layer.kind().raw() == 0
+                    && database
+                        .layer_effects(*id, self.limits())?
+                        .is_none_or(|fx| fx.active() == Some(false));
             let source = if stream
                 || working.source_only && can_redraw_material
-                || working.source_only && layer.kind().raw() == 0 && !material
+                || working.source_only && (layer.kind().raw() == 0 || masked_text) && !material
             {
                 None
             } else {
@@ -1508,25 +1788,39 @@ impl<R: Read + Seek> ClipFile<R> {
                     Some(key) => database.external_chunk(key)?.is_none(),
                     None => true,
                 };
-            let objects = if stream || layer.kind().raw() == 0 && !material {
-                let cached = source
-                    .as_ref()
-                    .and_then(|source| source.external_identifier());
-                if !stream
-                    && !working.omit_text
-                    && !working.source_only
-                    && let Some(cached) = cached
-                    && database.external_chunk(cached)?.is_some()
-                {
-                    None
-                } else {
-                    objects::LayerObjects::read(database, *id, self.limits())?
-                }
+            let editable = (layer.kind().raw() == 0 || masked_text) && !material;
+            let has_cache = editable
+                && !stream
+                && !working.source_only
+                && match source.as_ref().and_then(|s| s.external_identifier()) {
+                    Some(key) => database.external_chunk(key)?.is_some(),
+                    None => false,
+                };
+            let objects = if stream || editable && (working.omit_text || !has_cache) {
+                objects::LayerObjects::read(database, *id, self.limits())?
             } else {
                 None
             };
-            if working.source_only && layer.kind().raw() == 0 && !material && objects.is_none() {
-                return unsupported(Some(*id), "object has no supported editable source");
+            if editable && !has_cache && objects.is_none() {
+                // Converted lettering can retain a point-text record made up
+                // entirely of spaces. LayerObjects already ruled out vectors.
+                if !clipping_base
+                    && let Some(text) = database.point_text_layer(*id, self.limits())?
+                    && !text.objects().is_empty()
+                    && text
+                        .objects()
+                        .iter()
+                        .all(|o| !text::has_ink(o.text(), o.attributes()))
+                {
+                    if let Some(mask) = mask {
+                        working.release(mask.charged);
+                    }
+                    *count += 1;
+                    return Ok(());
+                }
+                if working.source_only {
+                    return unsupported(Some(*id), "object has no supported editable source");
+                }
             }
             if objects.is_none() {
                 if layer.kind().raw() == 0 || material {
@@ -1556,6 +1850,7 @@ impl<R: Read + Seek> ClipFile<R> {
             }
             let original = validate_material_original(self, database, layer)?;
             let mut texture_frame = None;
+            let mut crop = (0, 0);
             let (mut image, mut size, object_origin) = if let Some(objects) = objects {
                 let (x, y) = database.connection().query_row(
                     "SELECT LayerOffsetX, LayerOffsetY FROM Layer WHERE MainId = ?1",
@@ -1594,7 +1889,9 @@ impl<R: Read + Seek> ClipFile<R> {
                     source.attributes().bitmap_width(),
                     source.attributes().bitmap_height(),
                 );
-                let Some(frame) = material_line::original_placement(database, *id, size)? else {
+                let Some((mut frame, delta)) =
+                    material_line::original_placement(database, *id, size, dimensions)?
+                else {
                     return unsupported(Some(*id), "unknown original material geometry");
                 };
                 let bytes = u64::from(size.0)
@@ -1603,29 +1900,45 @@ impl<R: Read + Seek> ClipFile<R> {
                     .ok_or(Error::OffsetOverflow)?;
                 working.charge(bytes)?;
                 let image = self.decode_raster(database, source)?;
-                if image.format() != PixelFormat::Rgba8 || !image.data_state().is_present() {
-                    return unsupported(Some(*id), "missing original RGBA material");
+                if !image.data_state().is_present() {
+                    return unsupported(Some(*id), "missing original material");
                 }
-                let mut pixels = working.canvas(dimensions.0, dimensions.1)?;
-                for (y, row) in pixels
-                    .chunks_exact_mut(dimensions.0 as usize * 4)
-                    .enumerate()
-                {
+                let image = match image.format() {
+                    PixelFormat::GrayAlpha8 => expand_gray_alpha(image)?,
+                    PixelFormat::Gray8 => expand_single_ink(database, *id, image)?,
+                    _ => image,
+                };
+                let image = frame.prepare_tile(image, working)?;
+                let bytes = image.pixels().len() as u64;
+                let (origin, region) = if print_material && let Some(m) = mask.as_ref() {
+                    m.region(dimensions)
+                } else {
+                    ((0, 0), dimensions)
+                };
+                let mut pixels = working.canvas(region.0, region.1)?;
+                for (y, row) in pixels.chunks_exact_mut(region.0 as usize * 4).enumerate() {
                     for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        *pixel = frame.sample(&image, x as i64, y as i64);
+                        // Tiled material masks often expose only a small part of a page.
+                        if print_material
+                            && mask.as_ref().is_some_and(|m| {
+                                m.value(origin.0 + x as i64, origin.1 + y as i64) == 0
+                            })
+                        {
+                            continue;
+                        }
+                        *pixel = frame.sample(
+                            &image,
+                            origin.0 + x as i64 - delta.0,
+                            origin.1 + y as i64 - delta.1,
+                        );
                     }
                 }
                 working.release(bytes);
                 let len = pixels.len() as u64;
                 (
-                    RasterImage::from_pixels(
-                        dimensions.0,
-                        dimensions.1,
-                        PixelFormat::Rgba8,
-                        pixels,
-                    )?,
+                    RasterImage::from_pixels(region.0, region.1, PixelFormat::Rgba8, pixels)?,
                     len,
-                    Some((0, 0)),
+                    Some(origin),
                 )
             } else {
                 let source = source.ok_or_else(|| Error::UnsupportedRender {
@@ -1675,14 +1988,37 @@ impl<R: Read + Seek> ClipFile<R> {
                     .and_then(|value| value.checked_mul(4))
                     .ok_or(Error::OffsetOverflow)?;
                 working.charge(size)?;
-                let image = self.decode_raster(database, &source)?;
+                // Local blends are invariant to transparent padding. Retain
+                // full extents for all effects and expression conversions.
+                let image = if working.selected_state
+                    && layer.kind().raw() == 1
+                    && !material
+                    && source.attributes().default_fill() == 0
+                    && database.layer_effects(*id, self.limits())?.is_none()
+                    && expression::read(database, layer)?.is_none()
+                {
+                    let (image, offset) = self.decode_sparse_leaf(database, &source)?;
+                    crop = offset;
+                    image
+                } else {
+                    self.decode_raster(database, &source)?
+                };
                 if !image.data_state().is_present() {
                     return unsupported(Some(*id), "required cache has no external pixels");
+                }
+                if texture_frame.is_none() && (material || layer.kind().raw() == 0 || masked_text) {
+                    working.cached_object_layers += 1;
                 }
                 (image, size, None)
             };
             if image.format() == PixelFormat::GrayAlpha8 && matches!(layer.kind().raw(), 1 | 3) {
                 image = expand_gray_alpha(image)?;
+            }
+            if image.format() == PixelFormat::Gray8
+                && working.selected_state
+                && matches!(layer.kind().raw(), 1 | 3)
+            {
+                image = expand_single_ink(database, *id, image)?;
             }
             if image.format() != PixelFormat::Rgba8 {
                 return unsupported(
@@ -1708,6 +2044,12 @@ impl<R: Read + Seek> ClipFile<R> {
                         .ok_or(Error::OffsetOverflow)?,
                 )
             };
+            x = x
+                .checked_add(i64::from(crop.0))
+                .ok_or(Error::OffsetOverflow)?;
+            y = y
+                .checked_add(i64::from(crop.1))
+                .ok_or(Error::OffsetOverflow)?;
             let leaf_effects = database.layer_effects(*id, self.limits())?;
             let masked_range = masked_image_effect_range(database, *id)?;
             let mut mask_applied_before_effect = false;
@@ -1730,7 +2072,12 @@ impl<R: Read + Seek> ClipFile<R> {
                 }
                 mask_applied_before_effect = true;
             }
-            let preview = expression::read(database, layer)?;
+            let preview = if redraw_material {
+                material_threshold(database, *id)?.map(expression::Preview::material_monochrome)
+            } else {
+                None
+            }
+            .or(expression::read(database, layer)?);
             let water_preview = preview.is_some()
                 && leaf_effects
                     .as_ref()
@@ -1866,24 +2213,31 @@ impl<R: Read + Seek> ClipFile<R> {
                     mask.apply_sparse_line_default(&mut image, layer.is_clipped() || clipping_base);
                 }
                 if is_image_material(database, layer)? {
-                    let Some(bounds) = material_line::bounds(database, *id, layer.canvas_id())?
-                    else {
+                    let bounds = if leaf_effects
+                        .as_ref()
+                        .is_some_and(|fx| fx.legacy_print_trailer())
+                    {
+                        material_line::converted_bounds(database, *id)?
+                    } else {
+                        material_line::bounds(database, *id, layer.canvas_id())?
+                            .map(material_line::Stencil::Rect)
+                    };
+                    let Some(bounds) = bounds else {
                         return unsupported(
                             Some(*id),
                             "image-material line geometry is not calibrated",
                         );
                     };
-                    material_line::clip(&mut image, bounds);
+                    material_line::clip_stencil(&mut image, bounds);
                 }
             }
-            if default_material_reduction(database, layer)?
-                && leaf_effects.as_ref().is_some_and(|effects| {
-                    effects
-                        .calibrated_line()
-                        .or(effects.calibrated_material_monochrome())
-                        .is_some()
-                })
-            {
+            let reduced_line = leaf_effects.as_ref().is_some_and(|effects| {
+                effects
+                    .calibrated_line()
+                    .or(effects.calibrated_material_monochrome())
+                    .is_some()
+            });
+            if default_material_reduction(database, layer)? && reduced_line {
                 if depth != 0 || clipping_base || alpha_lock {
                     return unsupported(
                         Some(*id),
@@ -2180,10 +2534,23 @@ impl<R: Read + Seek> ClipFile<R> {
                 } else {
                     256
                 };
+                // A print raster carries the luminance grid with its
+                // backing pixels. Fill layers anchor their grid on canvas.
+                let screen_origin = if layer.kind().raw() == 1
+                    && effect.dot_shape_raw() == 1
+                    && effect.color_source_raw() == 1
+                    && leaf_effects
+                        .as_ref()
+                        .is_some_and(|fx| fx.print_tone().is_some())
+                {
+                    (0, 0)
+                } else {
+                    (x, y)
+                };
                 tone::apply_screen(
                     &mut image,
                     effect,
-                    (x, y),
+                    screen_origin,
                     tone_opacity,
                     working,
                     water_preview,
@@ -2471,6 +2838,208 @@ impl<R: Read + Seek> ClipFile<R> {
         Ok(())
     }
 
+    // Comic frame folders store the clipping contour as vector geometry.
+    // The frame border is painted above its children. Include its outer
+    // half in the mask so it survives isolation of the folder.
+    fn frame_mask(
+        &mut self,
+        db: &Database,
+        layer: &Layer,
+        (w, h): (u32, u32),
+        working: &mut WorkingSet,
+        borders: &mut Vec<(frame::Border, [u8; 4])>,
+    ) -> Result<Option<Mask>> {
+        let id = layer.id();
+        let invalid = || Error::UnsupportedRender {
+            layer_id: Some(id),
+            reason: "unsupported comic frame contour".into(),
+        };
+        let sources = db.vector_data_sources(id, self.limits())?;
+        let [source] = sources.as_slice() else {
+            return Err(invalid());
+        };
+        let vector = self.read_vector(db, source, self.limits())?;
+        // The frame is vector geometry in mask space. Offscreen offsets
+        // place the cached bitmap only and must not cancel a moved mask.
+        let query = if ["LayerMaskOffsetX", "LayerMaskOffsetY"]
+            .iter()
+            .all(|c| db.schema().has_column("Layer", c))
+        {
+            "SELECT LayerOffsetX+coalesce(LayerMaskOffsetX,0),LayerOffsetY+coalesce(LayerMaskOffsetY,0) FROM Layer WHERE MainId=?1"
+        } else {
+            "SELECT LayerOffsetX,LayerOffsetY FROM Layer WHERE MainId=?1"
+        };
+        let (x, y): (i32, i32) = db
+            .connection()
+            .query_row(query, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // Monochrome comic frames use their own expression controls.
+        // White-only output drops black ink but retains the clipping path.
+        let white_only = [
+            "ComicFrameColorTypeIndex",
+            "ComicFrameColorTypeBlackChecked",
+            "ComicFrameColorTypeWhiteChecked",
+        ]
+        .iter()
+        .all(|col| db.schema().has_column("Layer", col))
+            && db.connection().query_row(
+                "SELECT coalesce(ComicFrameColorTypeIndex=2 AND ComicFrameColorTypeBlackChecked=0
+                    AND ComicFrameColorTypeWhiteChecked=1,0) FROM Layer WHERE MainId=?1",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let charged = u64::from(w) * u64::from(h);
+        let mut mask = if layer.visibility_flags() & 2 != 0 {
+            working.charge(charged * 2)?;
+            Some(tiny_skia::Mask::new(w, h).ok_or_else(invalid)?)
+        } else {
+            None
+        };
+        if vector.stroke_count() == 0 {
+            return Err(invalid());
+        }
+        for stroke in vector.strokes() {
+            if stroke.curve_kind() != Some(crate::VectorCurveKind::Straight)
+                || stroke.kind() != Some(crate::VectorStrokeKind::Frame)
+                || !stroke.is_closed()
+                || stroke.point_count() < 3
+            {
+                return Err(invalid());
+            }
+            let mut path = tiny_skia::PathBuilder::new();
+            let mut corners = [[0.; 2]; 4];
+            for (i, p) in stroke.points().enumerate() {
+                let v = p.position().ok_or_else(invalid)?;
+                if let Some(point) = corners.get_mut(i) {
+                    *point = [v.x() + f64::from(x), v.y() + f64::from(y)];
+                }
+                let (a, b) = ((v.x() + f64::from(x)) as f32, (v.y() + f64::from(y)) as f32);
+                if !a.is_finite() || !b.is_finite() || a.abs().max(b.abs()) > 1e7 {
+                    return Err(invalid());
+                }
+                if i == 0 {
+                    path.move_to(a, b)
+                } else {
+                    path.line_to(a, b)
+                }
+            }
+            path.close();
+            let path = path.finish().ok_or_else(invalid)?;
+            let style = stroke.style().ok_or_else(invalid)?;
+            let radius = style.brush_radius().ok_or_else(invalid)?;
+            if !(0.0..=256.).contains(&radius) {
+                return Err(invalid());
+            }
+            // An unresolved fill leaves the mask empty when the paired
+            // outline still resolves. If both references are lost, retain
+            // the geometry for recovery instead of dropping the whole panel.
+            if let Some(fill @ 1..) = style.fill_style_id()
+                && matches!(style.frame_paint_flags(), Some(0x120 | 0x130))
+                && ["CanvasId", "MainId"].iter().all(|col| {
+                    db.schema().has_column("FillStyle", col)
+                        && db.schema().has_column("BrushStyle", col)
+                })
+                && !db.connection().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM FillStyle WHERE CanvasId=?1 AND MainId=?2)",
+                    (source.canvas_id(), fill),
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                let mut brush = style.brush_id();
+                // A fill-only outer frame may carry the pen on the inner
+                // frame. Both masks then clip the artwork, including siblings.
+                if style.frame_paint_flags() == Some(0x120)
+                    && let Some(child) = layer.first_child_id()
+                    && let [inner] = db.vector_data_sources(child, self.limits())?.as_slice()
+                    && inner.canvas_id() == source.canvas_id()
+                    && let Some(pen) = self
+                        .read_vector(db, inner, self.limits())?
+                        .strokes()
+                        .next()
+                        .and_then(|s| s.style())
+                    && pen.frame_paint_flags() == Some(0x130)
+                    && pen.fill_style_id() == Some(fill)
+                {
+                    brush = pen.brush_id();
+                }
+                if brush != 0
+                    && db.connection().query_row(
+                        "SELECT EXISTS(SELECT 1 FROM BrushStyle WHERE CanvasId=?1 AND MainId=?2)",
+                        (source.canvas_id(), brush),
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    continue;
+                }
+            }
+            // A fill-only frame can retain the previous pen and radius.
+            // Only an enabled outline extends the clipping contour.
+            if radius > 0. && style.frame_paint_flags() != Some(0x120) {
+                if style.opacity() != 1. {
+                    return Err(invalid());
+                }
+                let line = path
+                    .stroke(
+                        &tiny_skia::Stroke {
+                            width: 2. * radius as f32,
+                            ..Default::default()
+                        },
+                        1.,
+                    )
+                    .ok_or_else(invalid)?;
+                let c = style.main_color();
+                if white_only && [c.red_8bit(), c.green_8bit(), c.blue_8bit()] == [0; 3] {
+                    // The suppressed outline still removes its entire width
+                    // from the interior, including the half inside the path.
+                    let Some(mask) = mask.as_mut() else { continue };
+                    mask.fill_path(
+                        &path,
+                        tiny_skia::FillRule::Winding,
+                        false,
+                        tiny_skia::Transform::identity(),
+                    );
+                    mask.invert();
+                    mask.fill_path(
+                        &line,
+                        tiny_skia::FillRule::Winding,
+                        false,
+                        tiny_skia::Transform::identity(),
+                    );
+                    mask.invert();
+                    continue;
+                }
+                let line = if stroke.point_count() == 4
+                    && let Some(quad) = frame::Quad::legacy(corners, radius)
+                {
+                    frame::Border::Quad(quad)
+                } else {
+                    frame::Border::Path(line)
+                };
+                if let Some(mask) = mask.as_mut() {
+                    line.paint(mask);
+                }
+                borders.push((line, [c.red_8bit(), c.green_8bit(), c.blue_8bit(), 255]));
+            }
+            if let Some(mask) = mask.as_mut() {
+                mask.fill_path(
+                    &path,
+                    tiny_skia::FillRule::Winding,
+                    false,
+                    tiny_skia::Transform::identity(),
+                );
+            }
+        }
+        let Some(mask) = mask else { return Ok(None) };
+        let image = RasterImage::from_pixels(w, h, PixelFormat::Gray8, mask.data().to_vec())?;
+        working.release(charged);
+        Ok(Some(Mask {
+            image,
+            charged,
+            offset: (0, 0),
+            outside: 0,
+            sparse_line_tiles: None,
+        }))
+    }
+
     fn render_mask(
         &mut self,
         database: &Database,
@@ -2687,6 +3256,17 @@ fn calibrated_folder_effect_context(database: &Database, layer: &Layer) -> Resul
             .is_some_and(|source| matches!(source.attributes().default_fill(), 0 | 1)))
 }
 
+fn is_stream_line(database: &Database, layer: &Layer) -> Result<bool> {
+    Ok(layer.kind().raw() == 2
+        && !layer.is_folder()
+        && database.schema().has_column("Layer", "StreamLineIndex")
+        && database.connection().query_row(
+            "SELECT coalesce(StreamLineIndex,0)>0 FROM Layer WHERE MainId=?1",
+            [layer.id()],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
 fn default_material_reduction(database: &Database, layer: &Layer) -> Result<bool> {
     if layer.kind().raw() != 0 || layer.is_folder() {
         return Ok(false);
@@ -2695,9 +3275,13 @@ fn default_material_reduction(database: &Database, layer: &Layer) -> Result<bool
 }
 
 fn default_material_reduction_fields(database: &Database, layer_id: i64) -> Result<bool> {
+    Ok(material_threshold(database, layer_id)?.is_some())
+}
+
+fn material_threshold(database: &Database, layer_id: i64) -> Result<Option<u8>> {
     for column in ["DrawToRenderOffscreenType", "UsePreviewColorType"] {
         if !database.schema().has_column("Layer", column) {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let state: (Value, Value) = database.connection().query_row(
@@ -2706,8 +3290,9 @@ fn default_material_reduction_fields(database: &Database, layer_id: i64) -> Resu
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if state != (Value::Integer(20), Value::Integer(1)) {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut threshold = 128;
     for (column, expected) in [
         ("PreviewColorTypeIndex", 2),
         ("PreviewColorTypeBlackChecked", 1),
@@ -2721,21 +3306,23 @@ fn default_material_reduction_fields(database: &Database, layer_id: i64) -> Resu
         ("DrawUpperMipmapForMonochromeUse", 1),
     ] {
         if !database.schema().has_column("Layer", column) {
-            return Ok(false);
+            return Ok(None);
         }
         let value: Value = database.connection().query_row(
             &format!("SELECT {column} FROM Layer WHERE MainId = ?1"),
             [layer_id],
             |row| row.get(0),
         )?;
-        if value != Value::Integer(expected) {
-            return Ok(false);
+        if column == "PreviewColorTypeThresholdImage" && value == Value::Integer(0x7f7f7f7f) {
+            threshold = 127;
+        } else if value != Value::Integer(expected) {
+            return Ok(None);
         }
     }
     // These fields identify the measured default reduction state. Plain
     // material and texture caches already contain it; line extraction instead
     // reads the unreduced cache and thresholds its completed output.
-    Ok(true)
+    Ok(Some(threshold))
 }
 
 fn calibrated_material_color_mono_context(
@@ -3032,6 +3619,20 @@ fn calibrated_material_texture_context(
             .is_some_and(|mask| mask.attributes().default_fill() == 0))
 }
 
+fn is_text_object(database: &Database, layer: &Layer) -> Result<bool> {
+    if !database.schema().has_column("Layer", "TextLayerString")
+        || !database
+            .schema()
+            .has_column("Layer", "DrawToRenderOffscreenType")
+    {
+        return Ok(false);
+    }
+    Ok(database.connection().query_row(
+        "SELECT coalesce(DrawToRenderOffscreenType,0)=40 AND TextLayerString IS NOT NULL FROM Layer WHERE MainId=?1",
+        [layer.id()], |row| row.get(0),
+    )?)
+}
+
 fn is_image_material(database: &Database, layer: &Layer) -> Result<bool> {
     if !matches!(layer.kind().raw(), 0 | 2)
         || layer.is_folder()
@@ -3074,10 +3675,10 @@ fn is_image_material(database: &Database, layer: &Layer) -> Result<bool> {
     Ok(true)
 }
 
-fn require_inactive_effect_flags(database: &Database, layer_id: i64) -> Result<()> {
+fn require_inactive_effect_flags(database: &Database, layer_id: i64, legacy: bool) -> Result<()> {
     for column in ["LayerEffectAttached", "LayerEffectHas1_0_19"] {
         if !database.schema().has_column("Layer", column) {
-            if column == "LayerEffectAttached" {
+            if column == "LayerEffectAttached" || legacy {
                 continue;
             }
             return unsupported(
@@ -3211,6 +3812,18 @@ fn default_pair_effects(database: &Database, layer: &Layer, limits: Limits) -> R
     )
 }
 
+fn print_companion(database: &Database, layer: &Layer, limits: Limits) -> Result<bool> {
+    Ok(plain_raster_clipping_companion(database, layer, limits)?
+        || (layer.kind().raw() == 2
+            && layer.visibility_flags() == 3
+            && layer.blend_mode().raw() == 0
+            && layer.opacity() == 256
+            && layer.is_clipped()
+            && database
+                .layer_effects(layer.id(), limits)?
+                .is_some_and(|fx| fx.print_tone().is_some_and(|t| t.color_source_raw() != 2))))
+}
+
 fn plain_raster_clipping_companion(
     database: &Database,
     layer: &Layer,
@@ -3231,6 +3844,10 @@ fn plain_raster_clipping_layer(database: &Database, layer: &Layer, limits: Limit
     Ok(database
         .layer_effects(layer.id(), limits)?
         .is_none_or(|effects| effects.active() == Some(false)))
+}
+
+fn frame_folder(layer: &Layer) -> bool {
+    layer.kind().raw() == 0 && layer.is_folder() && matches!(layer.masking_flags(), 112 | 114)
 }
 
 fn validate_layer(
@@ -3259,10 +3876,32 @@ fn validate_layer(
         }
     }
     let color_effect = database.layer_color_effect(layer.id())?;
+    let unmasked_fill = fill_tone::unmasked(database, layer)?;
+    let print_kind = unmasked_fill
+        || layer.kind().raw() == 2
+        || layer.kind().raw() == 0 && is_image_material(database, layer)?;
+    let print_color = print_kind
+        && !layer.is_folder()
+        && !layer.is_clipped()
+        && layer.blend_mode().raw() == 0
+        && database
+            .layer_effects(layer.id(), limits)?
+            .is_some_and(|fx| fx.print_tone().is_some());
     if let Some(effect) = color_effect {
+        let colored_fill = layer.kind().raw() == 2
+            && database
+                .layer_effects(layer.id(), limits)?
+                .is_some_and(|fx| fx.active() == Some(false))
+            && fill_tone::calibrated(
+                database,
+                layer,
+                document.canvas(layer.canvas_id()).map(|c| c.resolution()),
+            )?;
         let folder_color_context = calibrated_folder_effect_context(database, layer)?;
         if effect.enabled_raw() != 1
             || !calibrated_effect_layer_kind(database, layer)?
+                && !print_color
+                && !colored_fill
                 && !(layer.kind().raw() == 0
                     && is_image_material(database, layer)?
                     && layer.blend_mode().raw() == 0
@@ -3278,6 +3917,22 @@ fn validate_layer(
         }
     }
     let effects = database.layer_effects(layer.id(), limits)?;
+    // A disabled mask leaves ordinary raster pixels. Screen those
+    // pixels before applying the layer's multiply blend.
+    let disabled_mask_screen = layer.kind().raw() == 3
+        && layer.visibility_flags() & 2 == 0
+        && layer.masking_flags() == 1
+        && layer.blend_mode().raw() == 2
+        && !layer.is_folder()
+        && !layer.is_clipped()
+        && color_effect.is_none()
+        && effects.as_ref().is_some_and(|fx| {
+            fx.print_tone().is_some_and(|t| t.color_source_raw() == 0)
+                && fx.edge().is_none()
+                && fx.line().is_none()
+                && fx.texture().is_none()
+        })
+        && database.layer_mask_raster_source(layer.id())?.is_some();
     let fill = effects
         .as_ref()
         .and_then(|effects| effects.calibrated_fill_tone());
@@ -3285,7 +3940,8 @@ fn validate_layer(
         && !fill_tone::calibrated(
             database,
             layer,
-            (screen.dot_shape_raw() == 1).then_some(screen.stored_resolution()),
+            (screen.dot_shape_raw() == 1 || screen.stored_resolution() >= 600.)
+                .then_some(screen.stored_resolution()),
         )?
     {
         return unsupported(id, "specified-density fill primitive is not calibrated");
@@ -3293,14 +3949,53 @@ fn validate_layer(
     let known_inactive_effects = effects
         .as_ref()
         .is_some_and(|effects| effects.active() == Some(false));
+    // An unmasked material uses the leaf screening path, which
+    // already folds reflected opacity into density before compositing.
+    if print_kind
+        && layer.opacity() != 256
+        && !(layer.kind().raw() == 0
+            && print_color
+            && layer.masking_flags() == 0
+            && layer.visibility_flags() & 2 == 0
+            && is_image_material(database, layer)?)
+        && effects.as_ref().is_some_and(|fx| {
+            fx.print_tone().is_some() && fx.tone_opacity_reflection_raw() == Some(1)
+        })
+    {
+        return unsupported(id, "partially opaque reflected print tone");
+    }
+    let print_material = (layer.kind().raw() == 2 || print_color || unmasked_fill)
+        && (is_image_material(database, layer)?
+            || effects
+                .as_ref()
+                .is_some_and(|fx| fx.print_tone().is_some_and(|t| t.color_source_raw() != 2))
+                && database.schema().has_column("Layer", "GradationFillInfo"))
+        && effects
+            .as_ref()
+            .is_none_or(|fx| fx.print_tone().is_some() || fx.active() == Some(false))
+        && (layer.blend_mode().raw() == 0
+            || layer.blend_mode().raw() == 14 && effects.is_none()
+            || layer.blend_mode().raw() == 2
+                && (layer.kind().raw() == 2 || unmasked_fill)
+                && effects
+                    .as_ref()
+                    .is_some_and(|fx| fx.print_tone().is_some_and(|t| t.color_source_raw() == 0))
+                && !is_image_material(database, layer)?)
+        && (!layer.is_clipped()
+            || layer.kind().raw() == 2
+                && layer.opacity() == 256
+                && layer.blend_mode().raw() == 0
+                && layer.visibility_flags() == 3
+                && !is_image_material(database, layer)?);
     if layer.kind().raw() == 2 && is_image_material(database, layer)? {
         let measured_line = effects.as_ref().is_some_and(|effects| {
             effects.calibrated_line().is_some()
                 || effects.calibrated_material_monochrome().is_some()
         }) || calibrated_material_line_tone_context(database, layer, limits)?;
         let measured_texture = calibrated_material_texture_context(database, layer, limits)?;
-        if (!measured_line && !measured_texture)
-            || !matches!(layer.opacity(), 0 | 1 | 17 | 63 | 127 | 128 | 255 | 256)
+        if !print_material
+            && ((!measured_line && !measured_texture)
+                || !matches!(layer.opacity(), 0 | 1 | 17 | 63 | 127 | 128 | 255 | 256))
         {
             return unsupported(id, "masked image-material line context is not calibrated");
         }
@@ -3423,7 +4118,32 @@ fn validate_layer(
                 );
             }
             let edge = effects.calibrated_edge();
-            let legacy_edge = effects.legacy_simple_edge().is_some();
+            let legacy_screen = effects.legacy_print_trailer()
+                && effects
+                    .print_tone()
+                    .is_some_and(|t| t.color_source_raw() == 0)
+                && matches!(layer.kind().raw(), 1 | 3)
+                && (layer.blend_mode().raw() == 0
+                    || layer.kind().raw() == 1
+                        && layer.is_clipped()
+                        && layer.blend_mode().raw() == 2)
+                && !layer.is_folder()
+                && color_effect.is_none();
+            let legacy_line = effects.legacy_print_trailer()
+                && effects.calibrated_line().is_some()
+                && (layer.kind().raw() == 1
+                    || layer.kind().raw() == 0 && is_image_material(database, layer)?)
+                && !layer.is_folder()
+                && !layer.is_clipped()
+                && layer.visibility_flags() == 1
+                && layer.opacity() == 256
+                && layer.blend_mode().raw() == 2
+                && color_effect.is_none();
+            let legacy_edge = effects.legacy_simple_edge().is_some()
+                || legacy_line
+                || (effects.legacy_print_trailer()
+                    && (effects.print_tone().is_some()
+                        || effects.calibrated_edge_tone().is_some()));
             let water = effects.calibrated_vivid_water();
             let standard_water = effects.calibrated_standard_water();
             let tone = effects.calibrated_tone();
@@ -3449,7 +4169,35 @@ fn validate_layer(
                 && (((density_raster || effects.default_raster_tone())
                     && effects.line().is_none())
                     || (effects.default_raster_line() && effects.tone().is_none()));
+            // A fully opaque, unclipped balloon or text object has no layer
+            // opacity to reflect. Stroke its rasterized shape like a plain leaf.
+            let object_edge = layer.kind().raw() == 0
+                && !layer.is_folder()
+                && !layer.is_clipped()
+                && layer.opacity() == 256
+                && layer.blend_mode().raw() == 0
+                && layer.masking_flags() == 0
+                && layer.visibility_flags() == 1
+                && edge.is_some()
+                && tone.is_none()
+                && color_effect.is_none()
+                && preview.is_none()
+                && effects.line().is_none()
+                && effects.texture().is_none()
+                && ((database
+                    .schema()
+                    .has_column("Layer", "VectorNormalBalloonIndex")
+                    && database.connection().query_row(
+                        "SELECT coalesce(VectorNormalBalloonIndex,0)>0 FROM Layer WHERE MainId=?1",
+                        [layer.id()],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                    || is_text_object(database, layer)?);
             if edge.is_some_and(|edge| edge.opacity_reflection_raw() == Some(0))
+                && !object_edge
+                && !(layer.is_folder()
+                    && layer.opacity() == 256
+                    && calibrated_folder_effect_context(database, layer)?)
                 && !masked_source
                 && !(plain_raster && color_effect.is_some() && tone.is_none() && preview.is_none())
                 && (!ordinary_pixels
@@ -3467,9 +4215,16 @@ fn validate_layer(
                         || effects.default_raster_line());
             // Mask order is independent of the selected dot. Keep the
             // circular-only constraint for combined and folder effects.
+            let masked_print = masked_source
+                && effects
+                    .print_tone()
+                    .is_some_and(|t| t.color_source_raw() == 0 && t.dot_shape_raw() == 1)
+                && effects.edge().is_none()
+                && effects.line().is_none()
+                && effects.texture().is_none();
             let masked_tone = masked_source
                 && tone.is_some()
-                && effects.default_raster_screen()
+                && (effects.default_raster_screen() || masked_print)
                 && effects.edge().is_none()
                 && effects.line().is_none();
             let masked_density = masked_raster
@@ -3497,6 +4252,7 @@ fn validate_layer(
                         && color_effect.is_none()
                         && calibrated_folder_effect_context(database, layer)?);
             if new_raster_context
+                && !print_material
                 && !default_folder_tone
                 && !single_raster_effect
                 && !colored_clipped_effect
@@ -3551,7 +4307,8 @@ fn validate_layer(
             {
                 return unsupported(id, "line/tone layer context is not calibrated");
             }
-            if tone.is_some_and(|effect| effect.dot_position() != [0.0; 2])
+            if !print_material
+                && tone.is_some_and(|effect| effect.dot_position() != [0.0; 2])
                 && (layer.is_folder()
                     || layer.kind().raw() != 1
                     || layer.visibility_flags() & 2 != 0
@@ -3576,6 +4333,7 @@ fn validate_layer(
             }
             if tone.is_some()
                 && effects.tone_opacity_reflection_raw() == Some(0)
+                && !print_material
                 && !masked_density
                 && (layer.is_folder()
                     || layer.kind().raw() != 1
@@ -3585,11 +4343,12 @@ fn validate_layer(
             {
                 return unsupported(id, "unreflected tone layer context is not calibrated");
             }
-            let masked_pixel_tone = tone.is_some_and(|effect| {
-                layer.kind().raw() == 3
-                    && layer.visibility_flags() & 2 != 0
-                    && effect.stored_resolution() == 72.0
-            });
+            let masked_pixel_tone = masked_print
+                || tone.is_some_and(|effect| {
+                    layer.kind().raw() == 3
+                        && layer.visibility_flags() & 2 != 0
+                        && effect.stored_resolution() == 72.0
+                });
             let blended_pixel_tone = tone.is_some_and(|effect| {
                 layer.kind().raw() == 1
                     && layer.visibility_flags() & 2 == 0
@@ -3603,7 +4362,11 @@ fn validate_layer(
                     && layer.blend_mode().raw() == 0
                     && effect.stored_resolution() == 72.0
             });
-            let colored_pixel_tone = plain_raster && effects.default_raster_line()
+            let colored_pixel_tone = plain_raster
+                && (effects.default_raster_line()
+                    || effects
+                        .print_tone()
+                        .is_some_and(|t| t.color_source_raw() != 2))
                 || line_tone.is_some()
                 || tone.is_some_and(|effect| {
                     layer.kind().raw() == 1
@@ -3719,10 +4482,14 @@ fn validate_layer(
                 {
                     return unsupported(id, "image-material line context is not calibrated");
                 }
-                let geometry = if monochrome.is_some() {
+                let geometry = if legacy_line {
+                    material_line::converted_bounds(database, layer.id())?
+                } else if monochrome.is_some() {
                     material_line::monochrome_bounds(database, layer.id(), layer.canvas_id())?
+                        .map(material_line::Stencil::Rect)
                 } else {
                     material_line::bounds(database, layer.id(), layer.canvas_id())?
+                        .map(material_line::Stencil::Rect)
                 };
                 if geometry.is_none() {
                     return unsupported(id, "image-material line geometry is not calibrated");
@@ -3781,6 +4548,10 @@ fn validate_layer(
                     || tone.is_some_and(|effect| effect.dot_shape_raw() != 1)
                         && layer.kind().raw() != 1
                         && !masked_pixel_tone)
+                && !print_material
+                && !print_color
+                && !disabled_mask_screen
+                && !legacy_screen
                 && !folder_tone_context
             {
                 return unsupported(id, "tone layer kind is not calibrated");
@@ -3945,6 +4716,7 @@ fn validate_layer(
                     && !calibrated_effect_layer_kind(database, layer)?
                 || layer.blend_mode().raw() != 0 && !blended_pixel_tone
                 || layer.opacity() != 256
+                    && fill.is_none()
                     && !material_line
                     && !tone.is_some_and(|effect| {
                         (layer.kind().raw() == 1 || masked_pixel_tone)
@@ -3965,6 +4737,12 @@ fn validate_layer(
                 && !colored_raster_edge
                 && !colored_circle_tone_context
                 && !folder_boundary_context
+                && !object_edge
+                && !disabled_mask_screen
+                && !legacy_screen
+                && !legacy_line
+                && !print_material
+                && !print_color
                 && !folder_tone_context
                 && !leaf_standard_context
                 && !masked_vivid_context
@@ -3975,6 +4753,8 @@ fn validate_layer(
                 && !material_texture_context
                 && !material_line_tone
                 && !material_color_mono
+                && !(layer.blend_mode().raw() == 2
+                    && fill.is_some_and(|t| t.stored_resolution() >= 600.))
             {
                 return unsupported(id, "edge-effect layer context is not calibrated");
             }
@@ -4038,7 +4818,11 @@ fn validate_layer(
         // Native saves retain the payload and attachment flags after the
         // effect's own enable switch is cleared. Unknown payloads never take
         // this path, and non-Boolean attachment metadata still fails.
-        require_inactive_effect_flags(database, layer.id())?;
+        require_inactive_effect_flags(
+            database,
+            layer.id(),
+            effects.as_ref().is_some_and(|fx| fx.legacy_print_trailer()),
+        )?;
     } else if !boundary_active && database.schema().has_column("Layer", "LayerEffectAttached") {
         require_neutral(database, "Layer", layer.id(), &["LayerEffectAttached"], id)?;
     }
@@ -4093,15 +4877,35 @@ fn validate_layer(
     // native CSP folder duplication and is already exposed by the layer model.
     let folder_flags = if layer.is_folder() { 3 | 16 } else { 3 };
     // Bit 2 toggles the editing ruler, which is not part of canvas output.
-    let ruler_visible = layer.visibility_flags() & 4 != 0
-        && matches!(layer.kind().raw(), 1 | 3)
-        && database.schema().has_column("Layer", "SpecialRulerManager")
-        && database.connection().query_row(
-            "SELECT coalesce(SpecialRulerManager,0)>0 FROM Layer WHERE MainId=?1",
-            [layer.id()],
-            |r| r.get::<_, bool>(0),
-        )?;
-    let visibility_mask = if ruler_visible { 7 } else { 3 };
+    // A normal folder may carry the shared ruler scope even when
+    // the actual manager is attached to a child layer.
+    let shared_folder = matches!(layer.kind().raw(), 0 | 2) && layer.is_folder();
+    let ruler_visible = if !frame_folder(layer)
+        && layer.visibility_flags() & 4 != 0
+        && (matches!(layer.kind().raw(), 1 | 3) || shared_folder)
+    {
+        let manager =
+            !shared_folder && database.schema().has_column("Layer", "SpecialRulerManager");
+        let range = database.schema().has_column("Layer", "RulerRange");
+        let query = match (manager, range) {
+            (true, true) => {
+                "SELECT coalesce(SpecialRulerManager,0)>0 OR coalesce(RulerRange,0)=2 FROM Layer WHERE MainId=?1"
+            }
+            (false, true) => "SELECT coalesce(RulerRange,0)=2 FROM Layer WHERE MainId=?1",
+            (true, false) => "SELECT coalesce(SpecialRulerManager,0)>0 FROM Layer WHERE MainId=?1",
+            (false, false) => return unsupported(id, "unknown visibility/folder flags"),
+        };
+        database
+            .connection()
+            .query_row(query, [layer.id()], |r| r.get::<_, bool>(0))?
+    } else {
+        false
+    };
+    let visibility_mask = if ruler_visible || frame_folder(layer) {
+        7
+    } else {
+        3
+    };
     if layer.visibility_flags() & !visibility_mask != 0 || layer.folder_flags() & !folder_flags != 0
     {
         return unsupported(id, "unknown visibility/folder flags");
@@ -4109,8 +4913,10 @@ fn validate_layer(
     if layer.clip_flags() & !1 != 0 {
         return unsupported(id, "unknown clipping flags");
     }
-    if !(matches!(layer.masking_flags(), 0 | 32)
+    if !(frame_folder(layer)
+        || matches!(layer.masking_flags(), 0 | 32)
         || white_raster_mask
+        || disabled_mask_screen
         || matches!(
             (layer.kind().raw(), layer.is_folder(), layer.masking_flags()),
             (2, true, 34) | (3, false, 2)
@@ -4121,7 +4927,6 @@ fn validate_layer(
         || layer.is_folder()
             && layer.kind().raw() == 2
             && layer.masking_flags() == 33
-            && layer.visibility_flags() & 2 != 0
             && database
                 .layer_mask_raster_source(layer.id())?
                 .is_some_and(|m| m.attributes().default_fill() == 1)
@@ -4129,15 +4934,17 @@ fn validate_layer(
             && layer.masking_flags() == 34
             && layer.visibility_flags() & 2 == 0
             && database.layer_mask_raster_source(layer.id())?.is_none()
-        || layer.kind().raw() == 1
+        || (layer.kind().raw() == 1
+            || layer.kind().raw() == 0
+                && (is_image_material(database, layer)? || is_text_object(database, layer)?))
             && layer.masking_flags() == 1
             && layer.visibility_flags() & 2 == 0
             && database.layer_mask_raster_source(layer.id())?.is_none()
         || layer.kind().is_correction() && matches!(layer.masking_flags(), 1 | 33)
-        || (fill.is_some() || hidden_solid_fill) && layer.masking_flags() == 1
+        || (fill.is_some() || hidden_solid_fill || print_material) && layer.masking_flags() == 1
         || layer.kind().raw() == 2
-            && is_image_material(database, layer)?
-            && layer.masking_flags() == 1)
+            && layer.masking_flags() == 1
+            && (is_image_material(database, layer)? || is_stream_line(database, layer)?))
     {
         return unsupported(id, "unknown masking flags");
     }
@@ -4150,11 +4957,37 @@ fn validate_layer(
             id,
         )?;
     }
+    // Black-only alpha ramps have no chromatic interpolation. The
+    // gradient decoder separately validates every stop and the geometry.
+    let inactive_ramp = known_inactive_effects && layer.kind().raw()==2 && !layer.is_folder()
+        && !layer.is_clipped() && layer.blend_mode().raw()==0 && layer.visibility_flags()==3
+        && database.schema().has_column("Layer","GradationFillInfo")
+        && database.schema().has_column("Layer","DrawToRenderOffscreenType")
+        && database.connection().query_row("SELECT coalesce(DrawToRenderOffscreenType=60 AND length(GradationFillInfo) BETWEEN 300 AND 65536,0) FROM Layer WHERE MainId=?1",[layer.id()],|r|r.get::<_,bool>(0))?;
+    let alpha_gradient = (print_material || inactive_ramp)
+        && !is_image_material(database, layer)?
+        && database
+            .schema()
+            .has_column("Layer", "GradationFillColorMixingInfo")
+        && database.connection().query_row(
+            "SELECT coalesce(GradationFillColorMixingInfo,0)=1 FROM Layer WHERE MainId=?1",
+            [layer.id()],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if !alpha_gradient {
+        require_neutral(
+            database,
+            "Layer",
+            layer.id(),
+            &["GradationFillColorMixingInfo"],
+            id,
+        )?;
+    }
     require_neutral(
         database,
         "Layer",
         layer.id(),
-        &["GradationFillColorMixingInfo", "UsePreviewMaskColorType"],
+        &["UsePreviewMaskColorType"],
         id,
     )?;
     let masked_image_tone = !layer.is_folder()
@@ -4283,7 +5116,16 @@ fn validate_layer(
         && matches!(layer.opacity(), 128 | 256)
         && (boundary_active || color_effect.is_some())
         && calibrated_folder_effect_context(database, layer)?;
+    // A monochrome material with no additional effect can retain
+    // the masked-image range. The mask still clips the sampled ink.
+    let masked_reduction = print_material
+        && layer.kind().raw() == 2
+        && effects.is_none()
+        && color_effect.is_none()
+        && layer.visibility_flags() == 3
+        && default_material_reduction_fields(database, layer.id())?;
     if !((masked_image_tone
+        || masked_reduction
         || masked_folder
         || supported_mix
         || masked_line
@@ -4325,7 +5167,17 @@ fn validate_layer(
         {
             return unsupported(id, "combined raster expression is not calibrated");
         }
-    } else if !default_material_reduction(database, layer)? {
+    } else if !default_material_reduction(database, layer)?
+        && !(print_material
+            && (effects.is_none()
+                || known_inactive_effects
+                || effects.as_ref().is_some_and(|fx| {
+                    fx.print_tone()
+                        .is_some_and(|t| t.color_source_raw() == 0 && t.dot_shape_raw() == 1)
+                }))
+            && is_image_material(database, layer)?
+            && default_material_reduction_fields(database, layer.id())?)
+    {
         require_neutral(database, "Layer", layer.id(), &["UsePreviewColorType"], id)?;
     }
     if !boundary_active
@@ -4493,13 +5345,19 @@ impl CurveWords {
 
     fn from_curve(curve: &CorrectionCurve) -> Option<Self> {
         let points = curve.points();
-        if points.first()?.output_raw() != 0 || points.last()?.output_raw() != u16::MAX {
+        let black = points.first()?.output_raw();
+        // A lifted black point on a rising quadratic changes the initial
+        // output, not the number of sampled segments. Keep other endpoint
+        // configurations on the general spline path.
+        if points.last()?.output_raw() != u16::MAX
+            || (black != 0 && (points.len() != 3 || points[1].output_raw() < black))
+        {
             return None;
         }
         if points.len() == 2 {
             return Some(Self::identity());
         }
-        let mut controls = vec![[0., 0.]];
+        let mut controls = vec![[0., f64::from(black)]];
         for p in &points[1..points.len() - 1] {
             controls.push([f64::from(p.input_raw()), f64::from(p.output_raw())]);
         }
@@ -4850,6 +5708,18 @@ fn hue_saturation_luminosity(
             amount = (expanded_amount * 256.0).ceil() / 256.0;
         }
         amount = amount.clamp(0.0, 1.0);
+    } else if saturation < 0 && hue == 0 && luminosity == 0 {
+        // The standalone slider truncates the chroma ratio and the
+        // reduction to Q16 separately. Subtracting the lost saturation
+        // preserves the remainder at integer value boundaries.
+        let ratio = (amount * 65536.).floor() as u64;
+        let reduction = u64::from(saturation.unsigned_abs()) * 65536 / 100;
+        let lost = (ratio * reduction) >> 16;
+        value -= ((maximum as u64 * lost) >> 17) as f64;
+        if lost == ratio {
+            return [value as u8; 3];
+        }
+        amount = (ratio - lost) as f64 / 65536.;
     } else if saturation < 0 {
         let factor = f64::from(100 + saturation) / 100.0;
         value = (value - value * amount * (1.0 - factor) / 2.0).ceil();
@@ -4913,7 +5783,7 @@ fn brightness_contrast(value: u8, brightness: i32, contrast: i32) -> u8 {
     (numerator.max(0) / denominator).min(255) as u8
 }
 
-fn paper_color(database: &Database, layer: &Layer) -> Result<[u8; 4]> {
+fn paper_color(database: &Database, layer: &Layer, selected: bool) -> Result<[u8; 4]> {
     let id = Some(layer.id());
     if layer.opacity() != 256
         || layer.blend_mode().raw() != 0
@@ -4930,20 +5800,30 @@ fn paper_color(database: &Database, layer: &Layer) -> Result<[u8; 4]> {
         "DrawColorMainGreen",
         "DrawColorMainBlue",
         "DrawColorEnable",
-        "SpecialRenderType",
         "MonochromeFillInfo",
     ] {
         if !database.schema().has_column("Layer", column) {
             return unsupported(id, format!("unknown paper state: {column} is absent"));
         }
     }
+    let special_column = if database.schema().has_column("Layer", "SpecialRenderType") {
+        "coalesce(SpecialRenderType,20)"
+    } else if selected
+        && database
+            .schema()
+            .has_column("Layer", "DrawToRenderOffscreenType")
+    {
+        "CASE WHEN DrawToRenderOffscreenType=61 THEN 20 ELSE 0 END"
+    } else {
+        return unsupported(id, "unknown paper renderer");
+    };
     let (red, green, blue, enabled, special, fill, x, y):
         (i64, i64, i64, i64, i64, Vec<u8>, i64, i64) = database.connection().query_row(
-            "SELECT DrawColorMainRed, DrawColorMainGreen, DrawColorMainBlue, DrawColorEnable, coalesce(SpecialRenderType,20), MonochromeFillInfo, LayerOffsetX, LayerOffsetY FROM Layer WHERE MainId = ?1",
+            &format!("SELECT DrawColorMainRed, DrawColorMainGreen, DrawColorMainBlue, DrawColorEnable, {special_column}, MonochromeFillInfo, LayerOffsetX, LayerOffsetY FROM Layer WHERE MainId = ?1"),
             [layer.id()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
         )?;
-    if enabled != 1 || special != 20 || (x, y) != (0, 0) {
+    if enabled != 1 || special != 20 || !selected && (x, y) != (0, 0) {
         return unsupported(id, "paper fill kind/placement is not calibrated");
     }
     if !plain_paper_fill(&fill) {
@@ -4961,6 +5841,43 @@ fn paper_color(database: &Database, layer: &Layer) -> Result<[u8; 4]> {
         color[channel] = (value / 0x0101_0101) as u8;
     }
     Ok(color)
+}
+
+// In a single-ink raster the channel stores coverage, not luminance.
+fn expand_single_ink(db: &Database, id: i64, image: RasterImage) -> Result<RasterImage> {
+    for name in [
+        "LayerColorTypeIndex",
+        "LayerColorTypeBlackChecked",
+        "LayerColorTypeWhiteChecked",
+    ] {
+        if !db.schema().has_column("Layer", name) {
+            return unsupported(Some(id), "unknown single ink");
+        }
+    }
+    let flags=db.connection().query_row("SELECT LayerColorTypeIndex,LayerColorTypeBlackChecked,LayerColorTypeWhiteChecked FROM Layer WHERE MainId=?1",[id],|r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?)))?;
+    let ink = match flags {
+        (Some(1 | 2), Some(1), Some(0)) => 0,
+        (Some(1 | 2), Some(0), Some(1)) => 255,
+        (None, None, None)
+            if db.connection().query_row(
+                "SELECT LayerType=2 AND DrawToRenderOffscreenType=20 FROM Layer WHERE MainId=?1",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )? =>
+        {
+            0
+        }
+        _ => return unsupported(Some(id), "unsupported single ink state"),
+    };
+    let (w, h) = (image.width(), image.height());
+    let mut data = image.into_pixels();
+    let len = data.len();
+    data.resize(len.checked_mul(4).ok_or(Error::OffsetOverflow)?, 0);
+    for i in (0..len).rev() {
+        let a = data[i];
+        data[4 * i..4 * i + 4].copy_from_slice(&[ink, ink, ink, a]);
+    }
+    RasterImage::from_pixels(w, h, PixelFormat::Rgba8, data)
 }
 
 // The decoded gray byte is straight luminance, independent of coverage.
@@ -4997,6 +5914,46 @@ fn plain_paper_fill(data: &[u8]) -> bool {
         && [scalar(46), scalar(50), scalar(54), scalar(58)] == [0, 0, 0, 1]
 }
 
+// Normal-over copies nontransparent pixels verbatim to a clear backdrop.
+// Keep its transparent white for pixels erased by the final mask.
+fn finish_isolated_target(target: &mut [u8], width: u32, mask: Option<&Mask>) {
+    for (y, row) in target.chunks_exact_mut(width as usize * 4).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if pixel[3] != 0
+                && let Some(mask) = mask
+            {
+                pixel[3] =
+                    (u16::from(pixel[3]) * u16::from(mask.value(x as i64, y as i64)) / 255) as u8;
+            }
+            if pixel[3] == 0 {
+                *pixel = [255, 255, 255, 0];
+            }
+        }
+    }
+}
+
+fn paint_frame_borders(
+    group: &mut [u8],
+    dimensions: (u32, u32),
+    borders: Vec<(frame::Border, [u8; 4])>,
+    working: &mut WorkingSet,
+) -> Result<()> {
+    for (path, color) in borders {
+        let bytes = u64::from(dimensions.0) * u64::from(dimensions.1);
+        working.charge(bytes)?;
+        let mut ink =
+            tiny_skia::Mask::new(dimensions.0, dimensions.1).ok_or(Error::OffsetOverflow)?;
+        path.paint(&mut ink);
+        for (pixel, &coverage) in group.as_chunks_mut::<4>().0.iter_mut().zip(ink.data()) {
+            if coverage != 0 {
+                *pixel = color;
+            }
+        }
+        working.release(bytes);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_normal(
     target: &mut [u8],
@@ -5013,12 +5970,9 @@ fn place_normal(
         dimensions,
         image,
         offset,
-        |destination, mut source, x, y| {
-            source[3] = scaled_alpha(source[3], opacity);
-            if let Some(mask) = mask {
-                source[3] = (u32::from(source[3]) * u32::from(mask.value(x, y)) / 255) as u8;
-            }
-            apply_blend(mode, destination, source, alpha_lock);
+        |destination, source, x, y| {
+            let coverage = mask.map_or(255, |m| m.value(x, y));
+            blend_sample(mode, destination, source, opacity, coverage, alpha_lock);
         },
     );
 }
@@ -5049,25 +6003,36 @@ fn place_line_overlay(
         line_origin.0 - target_origin.0,
         line_origin.1 - target_origin.1,
     );
-    place_pixels(target, dimensions, line, offset, |dst, mut src, x, y| {
+    place_pixels(target, dimensions, line, offset, |dst, src, x, y| {
         let m = mask.map_or(255, |mask| {
             mask.value(
                 x.saturating_add(target_origin.0),
                 y.saturating_add(target_origin.1),
             )
         });
-        let a = (u16::from(scaled_alpha(src[3], opacity)) * u16::from(m) / 255) as u8;
-        // A positive sample can truncate to zero through either opacity
-        // or masking. Multiply still runs its final Q8 interpolation.
-        if toned && a == 0 && src[3] != 0 && opacity != 0 && m != 0 && dst[3] != 0 {
-            for c in 0..3 {
-                dst[c] = ((u16::from(dst[c]) * 255 + u16::from(src[c])) / 256) as u8;
-            }
-            return;
-        }
-        src[3] = a;
-        apply_blend(if toned { 2 } else { 0 }, dst, src, alpha_lock);
+        blend_sample(if toned { 2 } else { 0 }, dst, src, opacity, m, alpha_lock);
     });
+}
+
+fn blend_sample(
+    mode: i64,
+    dst: &mut [u8],
+    mut src: [u8; 4],
+    opacity: u32,
+    mask: u8,
+    alpha_lock: bool,
+) {
+    let a = (u16::from(scaled_alpha(src[3], opacity)) * u16::from(mask) / 255) as u8;
+    // A positive sample can truncate to zero through either opacity
+    // or masking. Multiply still runs its final Q8 interpolation.
+    if mode == 2 && a == 0 && src[3] != 0 && opacity != 0 && mask != 0 && dst[3] != 0 {
+        for c in 0..3 {
+            dst[c] = ((u16::from(dst[c]) * 255 + u16::from(src[c])) / 256) as u8;
+        }
+        return;
+    }
+    src[3] = a;
+    apply_blend(mode, dst, src, alpha_lock);
 }
 
 fn place_pixels(
@@ -5087,21 +6052,23 @@ fn place_pixels(
         .1
         .saturating_add(i64::from(image.height()))
         .min(i64::from(dimensions.1));
+    if right <= left || bottom <= top {
+        return;
+    }
+    let width = (right - left) as usize;
+    let src = image.pixels().as_chunks::<4>().0;
+    let dst = target.as_chunks_mut::<4>().0;
     for y in top..bottom {
-        for x in left..right {
-            let source_index = (((y - offset.1) as u64 * u64::from(image.width())
-                + (x - offset.0) as u64)
-                * 4) as usize;
-            let destination_index = ((y as u64 * u64::from(dimensions.0) + x as u64) * 4) as usize;
-            let source: [u8; 4] = image.pixels()[source_index..source_index + 4]
-                .try_into()
-                .unwrap();
-            place(
-                &mut target[destination_index..destination_index + 4],
-                source,
-                x,
-                y,
-            );
+        let start = (y - offset.1) as usize * image.width() as usize + (left - offset.0) as usize;
+        let to = y as usize * dimensions.0 as usize + left as usize;
+        let row = &src[start..start + width];
+        let out = &mut dst[to..to + width];
+        for (i, (&pixel, dest)) in row.iter().zip(out).enumerate() {
+            // Both ordinary blending and line overlays leave zero-alpha
+            // source pixels untouched, including the toned multiply path.
+            if pixel[3] != 0 {
+                place(dest, pixel, left + i as i64, y);
+            }
         }
     }
 }
@@ -5734,16 +6701,38 @@ mod tests {
     }
 
     #[test]
+    fn reused_group_matches_normal_over_clear_with_offset_mask() {
+        let mask = Mask {
+            image: RasterImage::from_pixels(2, 2, PixelFormat::Gray8, [0, 128, 255, 1]).unwrap(),
+            offset: (1, 0),
+            outside: 255,
+            charged: 4,
+            sparse_line_tiles: None,
+        };
+        let pixels = [
+            3, 4, 5, 0, 1, 6, 8, 255, 15, 65, 57, 200, 1, 2, 3, 4, 67, 12, 34, 255, 78, 23, 54, 127,
+        ];
+        let image = RasterImage::from_pixels(3, 2, PixelFormat::Rgba8, pixels).unwrap();
+        for m in [None, Some(&mask)] {
+            let mut expected = [255, 255, 255, 0].repeat(6);
+            place_normal(&mut expected, (3, 2), &image, (0, 0), 256, m, 0, false);
+            let mut actual = pixels;
+            finish_isolated_target(&mut actual, 3, m);
+            assert_eq!(actual.as_slice(), expected);
+        }
+    }
+
+    #[test]
     fn inactive_effect_flags_allow_retained_booleans_but_reject_unknown_metadata() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection.execute_batch("CREATE TABLE Layer(MainId INTEGER, LayerEffectAttached INTEGER, LayerEffectHas1_0_19 INTEGER); INSERT INTO Layer VALUES(1,1,1),(2,0,NULL),(3,99,1),(4,1,99)").unwrap();
         let database = Database::from_connection(connection).unwrap();
         for id in [1, 2] {
-            require_inactive_effect_flags(&database, id).unwrap();
+            require_inactive_effect_flags(&database, id, false).unwrap();
         }
         for id in [3, 4] {
             assert!(matches!(
-                require_inactive_effect_flags(&database, id),
+                require_inactive_effect_flags(&database, id, false),
                 Err(Error::UnsupportedRender { .. })
             ));
         }
@@ -5752,8 +6741,9 @@ mod tests {
             .execute_batch("CREATE TABLE Layer(MainId INTEGER); INSERT INTO Layer VALUES(1)")
             .unwrap();
         let database = Database::from_connection(connection).unwrap();
+        require_inactive_effect_flags(&database, 1, true).unwrap();
         assert!(
-            matches!(require_inactive_effect_flags(&database, 1), Err(Error::UnsupportedRender { reason, .. }) if reason.contains("LayerEffectHas1_0_19 is absent"))
+            matches!(require_inactive_effect_flags(&database, 1,false), Err(Error::UnsupportedRender { reason, .. }) if reason.contains("LayerEffectHas1_0_19 is absent"))
         );
     }
 
@@ -5864,6 +6854,22 @@ mod tests {
         let mut group = [clear, clear, clear, ink, clear, clear].concat();
         prepare_folder_water(&mut group, 2);
         assert_eq!(group, [clear, clear, [0; 4], ink, clear, clear].concat());
+    }
+
+    #[test]
+    fn multiply_distinguishes_truncated_coverage_from_transparency() {
+        let pixel = |alpha, opacity, mask, locked| {
+            let mut dst = [80, 120, 160, 192];
+            blend_sample(2, &mut dst, [10, 120, 240, alpha], opacity, mask, locked);
+            dst
+        };
+        for locked in [false, true] {
+            assert_eq!(pixel(1, 128, 255, locked), [79, 120, 160, 192]);
+            assert_eq!(pixel(2, 256, 64, locked), [79, 120, 160, 192]);
+            for (a, opacity, mask) in [(0, 128, 255), (1, 0, 255), (1, 256, 0)] {
+                assert_eq!(pixel(a, opacity, mask, locked), [80, 120, 160, 192]);
+            }
+        }
     }
 
     #[test]
@@ -6101,6 +7107,16 @@ mod tests {
     }
 
     #[test]
+    fn lifted_black_quadratic_preserves_offset_and_word_grid() {
+        let master = CurveWords::sample(&[[0., 8192.], [16384., 65535.], [65535., 65535.]]);
+        let table = master.after(&CurveWords::identity());
+        assert_eq!(table[0], 32);
+        assert_eq!(table[15], 76);
+        assert_eq!(table[55], 153);
+        assert_eq!(table[255], 255);
+    }
+
+    #[test]
     fn curve_retains_sharp_bends_inside_a_word_grid_interval() {
         // At t = 1/32 the quadratic vertex is (62 P1 + P2) / 1024.
         // Its reflection has the same distance from the white endpoint.
@@ -6270,6 +7286,27 @@ mod tests {
         assert_eq!(table[0][132], 142);
         let level = LevelTransform::from_words([0, 32767, 65535, 10548, 65535]);
         assert_eq!(level.apply(33. * 257.).round() as u32 >> 8, 69);
+    }
+
+    #[test]
+    fn desaturation_quantizes_the_ratio_before_subtracting_chroma() {
+        let gray = |rgb| hue_saturation_luminosity(rgb, 0, -100, 0);
+        assert_eq!(gray([0; 3]), [0; 3]);
+        assert_eq!(gray([190; 3]), [190; 3]);
+        assert_eq!(gray([80, 160, 120]), [120; 3]);
+        assert_eq!(gray([150, 50, 80]), [101; 3]);
+        assert_eq!(gray([40, 51, 151]), [96; 3]);
+        assert_eq!(gray([255, 0, 0]), [128; 3]);
+    }
+
+    #[test]
+    fn partial_desaturation_preserves_the_fractional_value_remainder() {
+        let fade = |rgb| hue_saturation_luminosity(rgb, 0, -8, 0);
+        assert_eq!(fade([0; 3]), [0; 3]);
+        assert_eq!(fade([200; 3]), [200; 3]);
+        assert_eq!(fade([200, 150, 150]), [199, 153, 153]);
+        assert_eq!(fade([150, 200, 150]), [153, 199, 153]);
+        assert_eq!(fade([150, 150, 200]), [153, 153, 199]);
     }
 
     #[test]

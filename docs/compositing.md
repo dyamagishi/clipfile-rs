@@ -45,13 +45,21 @@ supported horizontal and vertical layouts are shaped using installed fonts.
 Object pixels pass through the existing layer-mask, border, opacity, and
 blend stages. Reconstructed paths and font rendering are approximations.
 
-### Fonts for uncached lettering
+### Balloon outlines
 
 The 600 dpi balloon fixtures also cover a straight triangular tail or
 a chain of four-knot thought bubbles after a solid frame. The renderer
 uses the parent pen for both and anchors text to the parent frame alone.
 The triangular join expects both base points inside a simple frame and
 one boundary intersection on each side. Bent tails remain unverified.
+
+Supported half-thickness flat pens use the saved `BrushStyle.RotationBase`
+angle in degrees clockwise. The renderer measures distance in the rotated
+pen coordinates and uses the same ellipse for pointed joins. A missing
+angle defaults to zero. Dynamic rotation and individual brush impressions
+remain unverified.
+
+### Fonts for uncached lettering
 
 For ordinary point text and text anchored to a single balloon, the renderer
 uses a valid object raster first. If it is absent, the default renderer loads
@@ -139,7 +147,8 @@ ongoing and was not covered by the original independent review.
 
 The renderer now evaluates brightness/contrast, levels, tone curves,
 hue/saturation/luminosity, color balance, inversion, posterization and threshold.
-For tone curves with fixed black and white output endpoints, evaluate each
+For tone curves with fixed black and white output endpoints and for rising
+three-point curves with lifted black and fixed white, evaluate each
 RGB channel first, pass the rounded 16-bit word through the master curve,
 then take the high byte. Use 32 straight segments per quadratic B-spline
 span. Compute the slope from the original vertices in input coordinates

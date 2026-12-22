@@ -217,13 +217,19 @@ fn setup_bytes(bytes: Vec<u8>) -> (ClipFile<Cursor<Vec<u8>>>, Database) {
     db.execute_batch(
         "
         ALTER TABLE Layer ADD COLUMN SpecialRulerManager INTEGER;
+        ALTER TABLE Layer ADD COLUMN RulerRange INTEGER;
         ALTER TABLE Layer ADD COLUMN OutputAttribute INTEGER;
+        ALTER TABLE Layer ADD COLUMN LayerColorTypeIndex INTEGER;
+        ALTER TABLE Layer ADD COLUMN LayerColorTypeBlackChecked INTEGER;
+        ALTER TABLE Layer ADD COLUMN LayerColorTypeWhiteChecked INTEGER;
         ALTER TABLE Layer ADD COLUMN LayerEffectInfo BLOB;
         ALTER TABLE Layer ADD COLUMN FilterLayerInfo BLOB;
         ALTER TABLE Layer ADD COLUMN SpecialRenderType INTEGER;
         ALTER TABLE Layer ADD COLUMN ResizableImageInfo BLOB;
         ALTER TABLE Layer ADD COLUMN ResizableOriginalMipmap INTEGER;
         ALTER TABLE Layer ADD COLUMN DrawToRenderOffscreenType INTEGER;
+        ALTER TABLE Layer ADD COLUMN DrawUpperMipmapForMonochromeIndex INTEGER;
+        ALTER TABLE Layer ADD COLUMN DrawUpperMipmapForMonochromeUse INTEGER;
         ALTER TABLE Layer ADD COLUMN DrawColorEnable INTEGER;
         ALTER TABLE Layer ADD COLUMN DrawColorMainRed INTEGER DEFAULT 0;
         ALTER TABLE Layer ADD COLUMN DrawColorMainGreen INTEGER DEFAULT 0;
@@ -357,7 +363,11 @@ fn edge_without_opacity_reflection_interpolates_the_outer_band() {
          ALTER TABLE Layer ADD COLUMN LayerEffectHas1_0_19 INTEGER;",
         )
         .unwrap();
-    for (smooth, outer) in [(true, [127, 128]), (false, [0, 255])] {
+    for (version, smooth, outer) in [
+        (1, true, [127, 128]),
+        (0, true, [127, 128]),
+        (1, false, [0, 255]),
+    ] {
         let mut record = payload(Boundary::Edge, false, false);
         let start = parameter_offset(&record, "Edge");
         for (i, byte) in [20_u32, 80, 130].into_iter().enumerate() {
@@ -365,6 +375,7 @@ fn edge_without_opacity_reflection_interpolates_the_outer_band() {
                 .copy_from_slice(&(byte * 0x01010101).to_be_bytes());
         }
         let tail = record.len() - 20;
+        record[tail + 3] = version;
         record[tail + 7] = u8::from(smooth);
         record[tail + 15] = 0;
         db.connection().execute("UPDATE Layer SET LayerEffectInfo=?1,LayerEffectAttached=1,LayerEffectHas1_0_19=NULL WHERE LayerType=1",[record]).unwrap();
@@ -1346,6 +1357,15 @@ fn noise_stretch_swaps_axes_and_preserves_half_turns() {
     // With no stretch both frequencies hit their upper bound through
     // size 15. Size 16 changes both the frequency and the octave.
     let minimum = render(72., 10, 0, 45, 0.).unwrap();
+    let stretched = render(600., 75, 15, 45, 0.).unwrap();
+    assert_ne!(
+        stretched.pixels(),
+        render(600., 75, 0, 45, 0.).unwrap().pixels()
+    );
+    assert_eq!(
+        stretched.pixels(),
+        render(600., 75, 15, 225, 0.).unwrap().pixels()
+    );
     for size in [12, 15] {
         assert_eq!(
             minimum.pixels(),
@@ -1643,6 +1663,45 @@ fn raster_preview_reads_thresholds_and_rejects_unknown_encoding() {
 }
 
 #[test]
+fn missing_reduced_material_cache_falls_back_to_original() {
+    let solid = |rgba: [u8; 4]| {
+        RasterImage::from_pixels(8, 8, PixelFormat::Rgba8, rgba.repeat(64)).unwrap()
+    };
+    let (mut clip, db) = setup_layers(solid([0, 0, 0, 255]), Some(solid([64, 64, 64, 128])));
+    let c = db.connection();
+    c.execute_batch("INSERT INTO Mipmap SELECT NULL,900,CanvasId,LayerId,1,901 FROM Mipmap WHERE MainId=(SELECT LayerRenderMipmap FROM Layer WHERE LayerName='ink');
+        INSERT INTO MipmapInfo SELECT NULL,901,CanvasId,LayerId,100,902,0 FROM Mipmap WHERE MainId=900;
+        INSERT INTO Offscreen SELECT NULL,902,CanvasId,LayerId,Attribute,CAST('extrnlid00000000000000000000000000000000' AS BLOB) FROM Offscreen WHERE LayerId=(SELECT MainId FROM Layer WHERE LayerName='ink') LIMIT 1;").unwrap();
+    c.execute(
+        "UPDATE Layer SET LayerType=0, DrawToRenderOffscreenType=20,
+         ResizableOriginalMipmap=LayerRenderMipmap, LayerRenderMipmap=900,
+         ResizableImageInfo=?1, UsePreviewColorType=1, DrawUpperMipmapForMonochromeUse=1,
+         DrawUpperMipmapForMonochromeIndex=1 WHERE LayerName='ink'",
+        [material_line::tests::frame(8, 8, 0., 0.)],
+    )
+    .unwrap();
+    let id = c
+        .query_row("SELECT MainId FROM Layer WHERE LayerName='ink'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(default_material_reduction_fields(&db, id).unwrap());
+    let mut draw = |allow_caches| {
+        let state = RenderState {
+            allow_caches,
+            ..Default::default()
+        };
+        let result = clip
+            .render_with_database_and_fonts(&db, 2, RenderOptions::default(), None, Some(&state))
+            .unwrap();
+        assert_eq!(result.report.cached_object_layers, 0);
+        result.image
+    };
+    let original = draw(false);
+    assert_eq!(draw(true), original);
+}
+
+#[test]
 fn texture_original_requires_matching_owner_and_tracks_signed_translation() {
     let solid = |rgba: [u8; 4]| {
         RasterImage::from_pixels(8, 8, PixelFormat::Rgba8, rgba.repeat(64)).unwrap()
@@ -1723,6 +1782,85 @@ fn gray_mask(values: &[u8], offset: (i64, i64), outside: u8) -> Mask {
 }
 
 #[test]
+fn moved_print_raster_carries_its_luminance_screen() {
+    let input = RasterImage::from_pixels(
+        56,
+        56,
+        PixelFormat::Rgba8,
+        [110, 110, 110, 255].repeat(56 * 56),
+    )
+    .unwrap();
+    let (mut clip, db) = setup(input);
+    let mut record = payload(Boundary::None, false, true);
+    let t = parameter_offset(&record, "Tone");
+    record[t + 4..t + 12].copy_from_slice(&600_f64.to_be_bytes());
+    record[t + 19] = 1;
+    record[t + 24..t + 32].copy_from_slice(&60_f64.to_be_bytes());
+    record[t + 52..t + 56].copy_from_slice(&3_i32.to_be_bytes());
+    db.connection()
+        .execute("UPDATE Canvas SET CanvasResolution=600", [])
+        .unwrap();
+    db.connection().execute("UPDATE Layer SET LayerEffectInfo=?1,LayerEffectAttached=1,LayerEffectHas1_0_19=1,LayerOpacity=256 WHERE LayerType=1",[&record]).unwrap();
+    let before = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap()
+        .image;
+    db.connection()
+        .execute(
+            "UPDATE Layer SET LayerOffsetX=-4,LayerOffsetY=5 WHERE LayerType=1",
+            [],
+        )
+        .unwrap();
+    let after = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap()
+        .image;
+    assert_ne!(before.pixels(), after.pixels());
+    let mut changed = false;
+    for y in 5..56 {
+        for x in 0..52 {
+            changed |= at(&before, x, y) != at(&before, x + 4, y - 5);
+            assert_eq!(at(&after, x, y), at(&before, x + 4, y - 5));
+        }
+    }
+    assert!(changed);
+}
+
+#[test]
+fn translated_noise_fill_uses_signed_canvas_coordinates() {
+    let blank = RasterImage::from_pixels(32, 32, PixelFormat::Rgba8, vec![0; 32 * 32 * 4]).unwrap();
+    let (_, db) = setup(blank.clone());
+    let mut record = payload(Boundary::None, false, true);
+    let t = parameter_offset(&record, "Tone");
+    record[t + 4..t + 12].copy_from_slice(&600_f64.to_be_bytes());
+    record[t + 15] = 7;
+    record[t + 19] = 2;
+    let mut draw = |x: i32, y: i32, origin| {
+        record[t + 52..t + 56].copy_from_slice(&x.to_be_bytes());
+        record[t + 56..t + 60].copy_from_slice(&y.to_be_bytes());
+        db.connection()
+            .execute(
+                "UPDATE Layer SET LayerEffectInfo=?1 WHERE LayerType=1",
+                [&record],
+            )
+            .unwrap();
+        let effect = db
+            .layer_effects(3, Limits::default())
+            .unwrap()
+            .unwrap()
+            .calibrated_fill_tone()
+            .unwrap();
+        let mut image = blank.clone();
+        tone::apply_specified_fill(&mut image, effect, origin);
+        image
+    };
+    let base = draw(0, 0, (20, 20));
+    let moved = draw(-3, 5, (17, 25));
+    assert_eq!(base.pixels(), moved.pixels());
+    assert_ne!(base.pixels(), draw(-3, 5, (20, 20)).pixels());
+}
+
+#[test]
 fn specified_fill_grid_follows_projected_basis_and_rejects_oversized_cells() {
     let blank = RasterImage::from_pixels(64, 64, PixelFormat::Rgba8, vec![0; 64 * 64 * 4]).unwrap();
     let (_, db) = setup(blank.clone());
@@ -1747,7 +1885,19 @@ fn specified_fill_grid_follows_projected_basis_and_rejects_oversized_cells() {
             .unwrap()
             .calibrated_fill_tone()?;
         let mut image = blank.clone();
-        tone::apply_specified_fill(&mut image, effect);
+        tone::apply_specified_fill(&mut image, effect, (0, 0));
+        let mut region =
+            RasterImage::from_pixels(7, 3, PixelFormat::Rgba8, vec![0; 7 * 3 * 4]).unwrap();
+        tone::apply_specified_fill(&mut region, effect, (17, 25));
+        for (row, expected) in region
+            .pixels()
+            .as_chunks::<28>()
+            .0
+            .iter()
+            .zip(image.pixels().as_chunks::<256>().0.iter().skip(25))
+        {
+            assert_eq!(row, &expected[68..96]);
+        }
         Some(image)
     };
     for (dpi, f, a, u, v) in [
@@ -1804,7 +1954,7 @@ fn specified_circle_repeats_whole_spots_and_masks_after_screening() {
             .calibrated_fill_tone()
             .unwrap();
         let mut image = blank.clone();
-        tone::apply_specified_fill(&mut image, fx);
+        tone::apply_specified_fill(&mut image, fx, (0, 0));
         assert_eq!(
             image
                 .pixels()
@@ -2110,6 +2260,110 @@ fn clipped_preview_thresholds_ink_before_restoring_base_alpha() {
     ));
 }
 
+fn shorten_legacy_effects(fx: &mut Vec<u8>) {
+    let water = parameter_offset(fx, "WaterEdge");
+    fx[water - 4..water].copy_from_slice(&40u32.to_be_bytes());
+    fx.drain(water + 36..water + 56);
+    fx.truncate(fx.len() - 8);
+    let len = fx.len() as u32;
+    fx[..4].copy_from_slice(&len.to_be_bytes());
+}
+
+#[test]
+fn inactive_legacy_effects_leave_pixels_unchanged() {
+    let (mut clip, db) =
+        setup(RasterImage::from_pixels(1, 1, PixelFormat::Rgba8, [9, 20, 70, 255]).unwrap());
+    let mut fx = payload(Boundary::None, false, false);
+    shorten_legacy_effects(&mut fx);
+    db.connection()
+        .execute(
+            "UPDATE Layer SET LayerEffectInfo=?1 WHERE LayerType=1",
+            [fx],
+        )
+        .unwrap();
+    let rendered = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap();
+    assert_eq!(at(&rendered.image, 0, 0), [9, 20, 70, 255]);
+}
+
+#[test]
+fn legacy_print_screen_keeps_its_separate_border() {
+    let mut pixels = vec![0; 32 * 32 * 4];
+    let idx = 4 * (16 * 32 + 16);
+    pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+    let (mut clip, db) =
+        setup(RasterImage::from_pixels(32, 32, PixelFormat::Rgba8, pixels).unwrap());
+    let mut fx = payload(Boundary::Edge, false, true);
+    shorten_legacy_effects(&mut fx);
+    let t = parameter_offset(&fx, "Tone");
+    fx[t + 4..t + 12].copy_from_slice(&600_f64.to_be_bytes());
+    fx[t + 19] = 0;
+    fx[t + 52..t + 56].copy_from_slice(&5_i32.to_be_bytes());
+    let e = parameter_offset(&fx, "Edge");
+    fx[e + 4..e + 12].copy_from_slice(&6_f64.to_be_bytes());
+    let c = db.connection();
+    c.execute("UPDATE Canvas SET CanvasResolution=600", [])
+        .unwrap();
+    c.execute("UPDATE Layer SET LayerEffectInfo=?1,LayerEffectAttached=1,LayerEffectHas1_0_19=1 WHERE LayerType=1",[fx]).unwrap();
+    let result = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap()
+        .image;
+    assert_eq!(at(&result, 12, 16)[3], 255);
+    assert_eq!(at(&result, 4, 16)[3], 0);
+}
+
+#[test]
+fn converted_noise_clips_to_bordered_raster_coverage() {
+    let ink =
+        RasterImage::from_pixels(64, 1, PixelFormat::Rgba8, [0, 0, 0, 255].repeat(64)).unwrap();
+    let mut base = vec![0; 64 * 4];
+    base[16 * 4..48 * 4].fill(255);
+    let base = RasterImage::from_pixels(64, 1, PixelFormat::Rgba8, base).unwrap();
+    let (mut clip, db) = setup_layers(ink, Some(base));
+    let c = db.connection();
+    c.execute("UPDATE Canvas SET CanvasResolution=600", [])
+        .unwrap();
+    for top in [false, true] {
+        let mut fx = payload(
+            if top { Boundary::None } else { Boundary::Edge },
+            false,
+            top,
+        );
+        shorten_legacy_effects(&mut fx);
+        if top {
+            let start = parameter_offset(&fx, "Tone");
+            fx[start + 4..start + 12].copy_from_slice(&600f64.to_be_bytes());
+            fx[start + 15] = 7;
+        }
+        c.execute("UPDATE Layer SET LayerClip=?1,LayerEffectInfo=?2,LayerEffectAttached=1,LayerEffectHas1_0_19=1,LayerOpacity=?3 WHERE LayerType=1 AND (LayerName='ink')=?1",params![top,fx,if top {128} else {256}]).unwrap();
+    }
+    let image = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap()
+        .image;
+    assert_eq!(at(&image, 0, 0)[3], 0);
+    assert_eq!(at(&image, 15, 0)[3], 255);
+    assert!((16..48).all(|x| at(&image, x, 0)[3] == 255));
+    assert!((16..48).any(|x| at(&image, x, 0)[0] < 255));
+    // Multiplying the black screen over white produces the same marks
+    // and keeps the whole alpha of the bordered base.
+    c.execute(
+        "UPDATE Layer SET LayerComposite=2 WHERE LayerName='ink'",
+        [],
+    )
+    .unwrap();
+    let multiplied = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap()
+        .image;
+    for x in 0..64 {
+        assert_eq!(at(&multiplied, x, 0)[3], at(&image, x, 0)[3]);
+    }
+    assert!((16..48).any(|x| at(&multiplied, x, 0)[0] < 255));
+}
+
 #[test]
 fn clipped_raster_effects_preserve_the_base_alpha() {
     let mut pixels = vec![0; 13 * 4];
@@ -2365,6 +2619,36 @@ fn four_rasters_alternate_opacity_and_keep_one_clipping_base() {
         clip.render_canvas_from_database(&db, 2, RenderOptions::default()),
         Err(Error::UnsupportedRender { .. })
     ));
+}
+
+#[test]
+fn disabled_empty_frame_does_not_hide_children() {
+    let mut builder = RasterDocumentBuilder::new(2, 1, Limits::default()).unwrap();
+    let mut options = RasterLayerOptions::new("ink");
+    options.parent = Some(builder.add_folder("group", None, 256).unwrap());
+    let color = [12, 34, 56, 255];
+    builder
+        .add_layer(
+            RasterImage::from_pixels(2, 1, PixelFormat::Rgba8, color.repeat(2)).unwrap(),
+            options,
+        )
+        .unwrap();
+    let (mut clip, db) = setup_bytes(builder.build().unwrap());
+    db.connection().execute("UPDATE Layer SET LayerType=0,LayerComposite=0,LayerMasking=114,LayerVisibility=1 WHERE LayerName='group'",[]).unwrap();
+    let result = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap();
+    assert_eq!(at(&result.image, 0, 0), color);
+    db.connection()
+        .execute(
+            "UPDATE Layer SET LayerVisibility=3 WHERE LayerName='group'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        clip.render_canvas_from_database(&db, 2, RenderOptions::default())
+            .is_err()
+    );
 }
 
 #[test]
@@ -2815,6 +3099,29 @@ fn draft_folder_exclusion_is_separate_from_saved_visibility() {
 }
 
 #[test]
+fn shared_ruler_visibility_keeps_folder_contents_visible() {
+    let mut b = RasterDocumentBuilder::new(1, 1, Limits::default()).unwrap();
+    let folder = b.add_folder("scope", None, 256).unwrap();
+    let mut options = RasterLayerOptions::new("paint");
+    options.parent = Some(folder);
+    b.add_layer(
+        RasterImage::from_pixels(1, 1, PixelFormat::Rgba8, vec![9, 20, 70, 255]).unwrap(),
+        options,
+    )
+    .unwrap();
+    let (mut clip, db) = setup_bytes(b.build().unwrap());
+    db.connection()
+        .execute_batch(
+            "UPDATE Layer SET LayerType=2, LayerVisibility=5, RulerRange=2 WHERE LayerName='scope'",
+        )
+        .unwrap();
+    let rendered = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap();
+    assert_eq!(at(&rendered.image, 0, 0), [9, 20, 70, 255]);
+}
+
+#[test]
 fn editing_ruler_does_not_hide_paint_or_enable_a_mask() {
     let (mut clip, db) =
         setup(RasterImage::from_pixels(1, 1, PixelFormat::Rgba8, vec![9, 20, 70, 255]).unwrap());
@@ -2832,21 +3139,31 @@ fn editing_ruler_does_not_hide_paint_or_enable_a_mask() {
         .render_canvas_from_database(&db, 2, RenderOptions::default())
         .unwrap();
     assert_eq!(at(&rendered.image, 0, 0), [9, 20, 70, 255]);
+    db.connection()
+        .execute_batch("UPDATE Layer SET SpecialRulerManager=NULL,RulerRange=2 WHERE LayerType=1")
+        .unwrap();
+    let rendered = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap();
+    assert_eq!(at(&rendered.image, 0, 0), [9, 20, 70, 255]);
 }
 
 #[test]
 fn legacy_and_unreflected_wide_borders_reach_the_full_radius() {
-    let mut ink = vec![0; 86 * 4];
+    let mut ink = vec![0; 106 * 4];
     // Any nonzero source leaves a solid interior, including legacy
-    // payloads with neither reflection nor smoothing selector.
-    ink[43 * 4 + 3] = 9;
-    let (mut clip, db) = setup(RasterImage::from_pixels(86, 1, PixelFormat::Rgba8, ink).unwrap());
-    for legacy in [false, true] {
+    // payloads without opacity reflection.
+    ink[53 * 4 + 3] = 9;
+    let (mut clip, db) = setup(RasterImage::from_pixels(106, 1, PixelFormat::Rgba8, ink).unwrap());
+    for (legacy, smooth) in [(false, true), (true, true), (true, false)] {
         let mut bytes = payload(Boundary::Edge, false, false);
         let width = parameter_offset(&bytes, "Edge") + 4;
-        bytes[width..width + 8].copy_from_slice(&40f64.to_be_bytes());
+        let radius = if legacy { 40f64 } else { 50f64 };
+        bytes[width..width + 8].copy_from_slice(&radius.to_be_bytes());
         if legacy {
             bytes.truncate(bytes.len() - 8);
+            let aa = bytes.len() - 5;
+            bytes[aa] = u8::from(smooth);
             let len = bytes.len() as u32;
             bytes[..4].copy_from_slice(&len.to_be_bytes());
         } else {
@@ -2858,12 +3175,13 @@ fn legacy_and_unreflected_wide_borders_reach_the_full_radius() {
             .render_canvas_from_database(&db, 2, RenderOptions::default())
             .unwrap()
             .image;
-        assert_eq!(at(&image, 4, 0), [255, 255, 255, 255]);
+        let shift = if legacy { 10 } else { 0 };
+        assert_eq!(at(&image, 4 + shift, 0), [255, 255, 255, 255]);
         if legacy {
-            assert_eq!(at(&image, 3, 0)[3], 131);
-            assert_eq!(at(&image, 2, 0)[3], 4);
+            assert_eq!(at(&image, 13, 0)[3], if smooth { 131 } else { 255 });
+            assert_eq!(at(&image, 12, 0)[3], if smooth { 4 } else { 0 });
         }
-        assert_eq!(at(&image, 1, 0)[3], 0);
+        assert_eq!(at(&image, 1 + shift, 0)[3], 0);
     }
 }
 
@@ -2884,4 +3202,101 @@ fn masked_layer_keeps_coverage_when_visibility_is_toggled() {
         let alphas = [0, 1, 2].map(|x| at(&result.image, x, 0)[3]);
         assert_eq!(alphas, if visible { [0, 128, 255] } else { [0; 3] });
     }
+}
+
+#[test]
+fn single_ink_uses_the_gray_plane_as_coverage() {
+    let (_, db) = setup(RasterImage::from_pixels(1, 1, PixelFormat::Rgba8, vec![0; 4]).unwrap());
+    let id = db
+        .connection()
+        .query_row(
+            "SELECT MainId FROM Layer WHERE LayerType=1 LIMIT 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    for (black, white, ink) in [(1, 0, 0u8), (0, 1, 255)] {
+        db.connection().execute("UPDATE Layer SET LayerColorTypeIndex=1,LayerColorTypeBlackChecked=?1,LayerColorTypeWhiteChecked=?2 WHERE MainId=?3",[black,white,id]).unwrap();
+        let image = RasterImage::from_pixels(3, 1, PixelFormat::Gray8, vec![0, 91, 255]).unwrap();
+        let result = expand_single_ink(&db, id, image).unwrap();
+        assert_eq!(
+            result.pixels(),
+            [ink, ink, ink, 0, ink, ink, ink, 91, ink, ink, ink, 255]
+        );
+    }
+}
+
+#[test]
+fn normal_export_omits_story_information_but_keeps_monochrome_art() {
+    let (mut clip, db) =
+        setup(RasterImage::from_pixels(1, 1, PixelFormat::Rgba8, vec![11, 11, 11, 255]).unwrap());
+    db.connection().execute_batch("UPDATE Canvas SET CanvasDefaultColorTypeIndex=2,CanvasDefaultChannelOrder=17;UPDATE Layer SET OutputAttribute=3 WHERE LayerType=1").unwrap();
+    let state = RenderState {
+        omit_drafts: true,
+        ..Default::default()
+    };
+    for (kind, attr, alpha) in [(1, 3, 255), (800, 3, 0), (513, 2, 0)] {
+        db.connection()
+            .execute(
+                "UPDATE Layer SET LayerType=?1,OutputAttribute=?2 WHERE MainId=3",
+                [kind, attr],
+            )
+            .unwrap();
+        let result = clip
+            .render_with_database_and_fonts(&db, 2, RenderOptions::default(), None, Some(&state))
+            .unwrap();
+        assert_eq!(at(&result.image, 0, 0)[3], alpha);
+    }
+}
+
+#[test]
+fn cache_report_distinguishes_original_pixels_from_derived_layer_images() {
+    let (mut clip, db) =
+        setup(RasterImage::from_pixels(1, 1, PixelFormat::Rgba8, vec![1, 2, 3, 255]).unwrap());
+    let state = RenderState {
+        allow_caches: true,
+        omit_drafts: true,
+        ..Default::default()
+    };
+    for (kind, cached) in [(1, 0), (0, 1)] {
+        db.connection()
+            .execute(
+                "UPDATE Layer SET LayerType=?1, DrawToRenderOffscreenType=40 WHERE MainId=3",
+                [kind],
+            )
+            .unwrap();
+        let result = clip
+            .render_with_database_and_fonts(&db, 2, RenderOptions::default(), None, Some(&state))
+            .unwrap();
+        assert_eq!(result.report.cached_object_layers, cached);
+        assert_eq!(result.report.cached_text_objects, 0);
+        assert_eq!(at(&result.image, 0, 0), [1, 2, 3, 255]);
+    }
+}
+
+#[test]
+fn sparse_leaf_preserves_offset_and_cropped_edge_pixels() {
+    // The builder omits empty blocks on offset layers.
+    let mut builder = RasterDocumentBuilder::new(521, 269, Limits::default()).unwrap();
+    let mut options = RasterLayerOptions::new("sparse");
+    options.offset = (520, 268);
+    let ink = RasterImage::from_pixels(1, 1, PixelFormat::Rgba8, vec![2, 3, 4, 255]).unwrap();
+    builder.add_layer(ink, options).unwrap();
+    let (mut clip, db) = setup_builder(builder);
+    let source = db.layer_raster_source(3).unwrap().unwrap();
+    let (tile, (x, y)) = clip.decode_sparse_leaf(&db, &source).unwrap();
+    assert_eq!((x, y), (512, 256));
+    assert_eq!((tile.width(), tile.height()), (9, 13));
+    assert_eq!(at(&tile, 8, 12), [2, 3, 4, 255]);
+    let result = clip
+        .render_with_database_and_fonts(
+            &db,
+            2,
+            RenderOptions::default(),
+            None,
+            Some(&RenderState::default()),
+        )
+        .unwrap();
+    assert_eq!(at(&result.image, 520, 268), [2, 3, 4, 255]);
+    assert_eq!(at(&result.image, 8, 12)[3], 0);
 }

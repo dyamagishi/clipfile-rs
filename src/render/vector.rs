@@ -1,3 +1,4 @@
+pub(super) mod ribbon;
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, Point, Stroke, Transform,
 };
@@ -58,7 +59,7 @@ pub(super) fn draw_vector(
     pixmap: &mut PixmapMut<'_>,
     vector: &VectorData,
     transform: Transform,
-    taper: Option<f32>,
+    taper: Option<Taper>,
     mut brush_aa: impl FnMut(u32, u32) -> crate::Result<Option<super::balloon::Pen>>,
 ) -> crate::Result<VectorRenderStats> {
     let mut stats = VectorRenderStats::default();
@@ -131,17 +132,31 @@ pub(super) fn draw_vector(
     Ok(stats)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Taper {
+    pub centered: bool,
+    pub(super) ratios: [f32; 2],
+    pub(super) hardness: f32,
+}
+
 // Generated focus lines carry the taper in StreamLine rather than in
 // individual width factors. Only collapse collinear, constant-width runs.
 fn draw_tapered_ray(
     pixmap: &mut PixmapMut<'_>,
     stroke: VectorStroke<'_>,
     transform: Transform,
-    ratio: f32,
+    Taper {
+        centered,
+        ratios: [start, end],
+        hardness,
+    }: Taper,
 ) -> Option<()> {
     let style = stroke.style()?;
     if style.kind() != VectorStrokeKind::Normal
-        || stroke.curve_kind()? != VectorCurveKind::Straight
+        || !matches!(
+            stroke.curve_kind()?,
+            VectorCurveKind::Straight | VectorCurveKind::Quadratic
+        )
         || stroke.is_closed()
     {
         return None;
@@ -152,44 +167,196 @@ fn draw_tapered_ray(
     let v = b - a;
     let length = v.x.hypot(v.y);
     let radius = style.brush_radius()? as f32;
-    if length < 1. || !(0.0..=64.).contains(&radius) || !(0. < ratio && ratio <= 1.) {
+    if length < 1.
+        || !(0.0..=64.).contains(&radius)
+        || !((0.0..=1.).contains(&start) && (0.0..=1.).contains(&end) && start + end > 0.)
+    {
         return None;
     }
     let normal = Point::from_xy(-v.y / length, v.x / length);
-    for point in stroke.points() {
+    let mut previous = 0.;
+    for (index, point) in stroke.points().enumerate() {
         let f = point.factors()?;
-        let p = raster_point(point.position()?)? - a;
-        if f.width_factor() != 1.
-            || f.opacity_factor() != 1.
-            || (p.x * normal.x + p.y * normal.y).abs() > 0.01
-        {
+
+        if f.width_factor() != 1. || f.opacity_factor() != 1. {
             return None;
         }
+
+        let controls = point
+            .control_points()
+            .take(usize::from(index + 1 < stroke.point_count() as usize));
+        for pos in std::iter::once(point.position()?).chain(controls) {
+            let p = raster_point(pos)? - a;
+            let along = p.x * normal.y - p.y * normal.x;
+            if (p.x * normal.x + p.y * normal.y).abs() > 0.01 || along < previous - 0.01 {
+                return None;
+            }
+            previous = along;
+        }
     }
+    let (start, end) = if centered
+        && stroke.point_count() == 4
+        && stroke.curve_kind() == Some(VectorCurveKind::Straight)
+    {
+        // A centered stream has two anchors delimiting its constant-width
+        // middle. Each ratio applies to the span outside its own anchor.
+        let near = raster_point(stroke.point(1)?.position()?)?;
+        let far = raster_point(stroke.point(2)?.position()?)?;
+        (
+            start * (near - a).length() / length,
+            end * (b - far).length() / length,
+        )
+    } else {
+        (start, end)
+    };
+    // When both ramps span the whole line, meet at the midpoint.
+    let total = (start + end).max(1.);
+    let (start, end) = (start / total, end / total);
     let mut path = PathBuilder::new();
-    path.move_to(a.x + normal.x * radius, a.y + normal.y * radius);
-    let mut side = |sign: f32, i: i32| {
-        let u = i as f32 / 24.;
-        let t = 1. - ratio * (1. - u);
-        // Approximate the observed eased falloff from full width to zero.
-        let r = sign * radius * (1. - u * u * (2. - u));
+    // The two ramps are measured independently from their respective
+    // endpoints. Leave a constant-width section between the ramps.
+    // A smooth cubic joins the full-width section with zero slope.
+    // Either tip keeps about one tenth of a pixel of radius.
+    // With the 95% hardness brush the binary stamp keeps a visible
+    // minimum tip. Approximate its pixel-grid offset and thresholded edge.
+    let soft = hardness == 0.95 && start > 0. && end > 0.;
+    let a = if soft {
+        a + Point::from_xy(0.28, 0.28)
+    } else {
+        a
+    };
+    let width = |f: f32| {
+        let ramp = f * (1.5 - 0.5 * f * f);
+        if soft {
+            (radius * ramp - 0.10).max(0.75)
+        } else {
+            let tip = radius.min(0.1);
+            tip + (radius - tip) * ramp
+        }
+    };
+    let first = if start > 0. { width(0.) } else { radius };
+    path.move_to(a.x + normal.x * first, a.y + normal.y * first);
+    let mut side = |sign: f32, t: f32, u: f32| {
+        let r = sign * width(1. - u);
         path.line_to(a.x + t * v.x + normal.x * r, a.y + t * v.y + normal.y * r);
     };
-    for i in 0..=24 {
-        side(1., i);
+    for sign in [1., -1.] {
+        let (near, far) = if sign > 0. {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let along = |t: f32| if sign > 0. { t } else { 1. - t };
+        if near > 0. {
+            for i in 0..=24 {
+                let u = i as f32 / 24.;
+                side(sign, along(near * u), 1. - u);
+            }
+        } else {
+            side(sign, along(0.), 0.);
+        }
+        if far > 0. {
+            for i in 0..=24 {
+                let u = i as f32 / 24.;
+                side(sign, along(1. - far * (1. - u)), u);
+            }
+        } else {
+            side(sign, along(1.), 0.);
+        }
     }
-    for i in (0..=24).rev() {
-        side(-1., i);
-    }
-    path.line_to(a.x - normal.x * radius, a.y - normal.y * radius);
-    path.line_to(a.x + normal.x * radius, a.y + normal.y * radius);
     path.close();
+    if start == 0. {
+        // The full-width end of an out-only ray retains the first
+        // brush stamp. Its octagon is aligned with the canvas axes,
+        // independent of the ray angle. Match the body's winding so
+        // translucent strokes are filled only once at the overlap.
+        path.move_to(a.x + radius, a.y);
+        for i in 1..8 {
+            let (sin, cos) = (-(i as f32) * std::f32::consts::FRAC_PI_4).sin_cos();
+            path.line_to(a.x + radius * cos, a.y + radius * sin);
+        }
+        path.close();
+    }
     let path = path.finish()?;
     checked_extent(&path, 0., transform)?;
     let mut brush = paint(style.main_color(), style.opacity());
     brush.anti_alias = false;
     pixmap.fill_path(&path, &brush, FillRule::Winding, transform, None);
     Some(())
+}
+
+// Converted pen records store a separate radius multiplier before
+// the generic width/opacity factors. Approximate each quadratic by
+// tapered segments and round each join with its own local radius.
+fn converted_pen(stroke: VectorStroke<'_>, base: f32) -> Option<Path> {
+    if stroke.layout().header_size() != 92
+        || !matches!(stroke.flags()?.raw(), 0x2011 | 0x2021)
+        || stroke.point_count() > 8192
+        || !(0.0..=256.).contains(&base)
+    {
+        return None;
+    }
+    let radius = |p: VectorPoint<'_>| {
+        let multiplier = f32::from_be_bytes(p.raw().get(36..40)?.try_into().ok()?);
+        // Interpolating a taper down to zero can leave a negative
+        // residual smaller than one unit of f32 precision at full pressure.
+        // Keep the pressure profile instead of rejecting the entire path.
+        let multiplier = if (-f32::EPSILON..0.).contains(&multiplier) {
+            0.
+        } else {
+            multiplier
+        };
+        let r = base * multiplier * p.width_factor()?;
+        (r.is_finite() && (0.0..=512.).contains(&r)).then_some(r)
+    };
+    let scaled = |p: Point, s: f32| Point::from_xy(p.x * s, p.y * s);
+    let mut it = stroke.points();
+    let mut prev = it.next()?;
+    let mut a = raster_point(prev.position()?)?;
+    let mut r = radius(prev)?;
+    let mut path = PathBuilder::new();
+    path.push_circle(a.x, a.y, r);
+    for point in it {
+        let b = raster_point(point.position()?)?;
+        let end = radius(point)?;
+        let mid = scaled(a + b, 0.5);
+        let control = match prev.control_points().next() {
+            Some(p) => raster_point(p)?,
+            None => mid,
+        };
+        let steps = ((control - mid).length().sqrt() * 2.).ceil().clamp(1., 16.) as usize;
+        let mut last = a;
+        let mut last_r = r;
+        for i in 1..=steps {
+            let u = i as f32 / steps as f32;
+            let next = scaled(a, (1. - u) * (1. - u))
+                + scaled(control, 2. * u * (1. - u))
+                + scaled(b, u * u);
+            let next_r = r + (end - r) * u;
+            let delta = next - last;
+            let len = delta.length();
+            if len > 0.0001 {
+                let normal = Point::from_xy(delta.y / len, -delta.x / len);
+                let start = last + scaled(normal, last_r);
+                path.move_to(start.x, start.y);
+                for p in [
+                    next + scaled(normal, next_r),
+                    next - scaled(normal, next_r),
+                    last - scaled(normal, last_r),
+                ] {
+                    path.line_to(p.x, p.y);
+                }
+                path.close();
+            }
+            path.push_circle(next.x, next.y, next_r);
+            last = next;
+            last_r = next_r;
+        }
+        prev = point;
+        a = b;
+        r = end;
+    }
+    path.finish()
 }
 
 fn draw_stroke(
@@ -248,6 +415,17 @@ fn draw_stroke(
     }
     let mut outline = paint(style.main_color(), style.opacity() * opacity_factor);
     outline.anti_alias = aa != Some(0);
+    if style.kind() == VectorStrokeKind::Normal
+        && !stroke.is_closed()
+        && !dot
+        && let Some(pen_path) = converted_pen(stroke, nominal_width as f32 * 0.5)
+    {
+        checked_extent(&pen_path, 0., transform)?;
+        union.flush(pixmap);
+        outline.anti_alias = false;
+        pixmap.fill_path(&pen_path, &outline, FillRule::Winding, transform, None);
+        return Some(());
+    }
     if dot {
         if width == 0.0 {
             return None;
@@ -273,7 +451,16 @@ fn draw_stroke(
         None
     };
     if fill.is_none() && width == 0.0 {
-        return None;
+        // Text balloons may retain an invisible outline for positioning.
+        // Render their text separately even when the saved contour is complex.
+        return (style.kind() == VectorStrokeKind::Frame
+            && curve == VectorCurveKind::Straight
+            && style.brush_radius() == Some(0.)
+            && ((stroke.point_count() == 4 && style.brush_id() == 0)
+                || (stroke.is_closed()
+                    && style.frame_paint_flags() == Some(0x160)
+                    && style.fill_style_id() == Some(0))))
+        .then_some(());
     }
     let mut path = path.finish()?;
     let mut splice = None;
@@ -296,7 +483,7 @@ fn draw_stroke(
     checked_extent(&path, width / 2.0, transform)?;
     let solid = pen.filter(|_| {
         (1.0..=64.0).contains(&width)
-            && stroke.point_count() <= 32
+            && (stroke.point_count() <= 32 || (spline && stroke.point_count() <= 256))
             && (transform.is_identity() || transform.is_translate())
     });
     if solid.is_none() {
@@ -339,7 +526,15 @@ fn draw_stroke(
         // A pointed cubic balloon joins the two endpoint tangents
         // at the local pen width. Ignore knots removed by a tail or
         // hidden inside an earlier balloon in the same frame group.
-        let spline_tip = curve == VectorCurveKind::Spline && pen.flat;
+        let round_pressure = pen.dynamics.filter(|effect| {
+            !pen.flat
+                && pen.aa == 1
+                && matches!(
+                    effect,
+                    super::balloon::SizeCurve::Pressure { flat: false, .. }
+                )
+        });
+        let spline_tip = curve == VectorCurveKind::Spline && (pen.flat || round_pressure.is_some());
         if (curve == VectorCurveKind::Cubic && !pen.flat || spline_tip) && style.opacity() == 1. {
             let n = stroke.point_count() as usize;
             for i in 0..n {
@@ -358,7 +553,19 @@ fn draw_stroke(
                     }
                     let a = raster_point(previous.position()?)?;
                     let b = raster_point(stroke.point((i + 1) % n)?.position()?)?;
-                    spline_nib_join(a, p, b, r)
+                    if let Some(effect) = round_pressure {
+                        pressure_spline_join(a, p, b, r * effect.knot_scale(point.raw()))
+                    } else {
+                        spline_nib_join(
+                            a,
+                            p,
+                            b,
+                            (r, pen.angle),
+                            point.flags()?,
+                            pen.tip_scale(point.raw()),
+                            smooth_return(stroke, i, a, p, b),
+                        )
+                    }
                 } else {
                     let a = raster_point(previous.control_points().nth(1)?)?;
                     let b = raster_point(point.control_points().next()?)?;
@@ -387,7 +594,8 @@ fn draw_stroke(
             let a = raster_point(tail.point(middle - 1)?.position()?)?;
             let b = raster_point(tail.point(middle + 1)?.position()?)?;
             let r = (nominal_width as f32 * 0.5 * tip.factors()?.width_factor()).min(64.);
-            if let Some(join) = pointed_join(a, p, b, r, pen.flat) {
+            if let Some(join) = pointed_join_along(a, p, b, r, pen.flat.then_some(pen.angle), None)
+            {
                 checked_extent(&join, 0., transform)?;
                 pixmap.fill_path(&join, &outline, FillRule::Winding, transform, None);
             }
@@ -409,21 +617,104 @@ fn draw_stroke(
     Some(())
 }
 
-// A freehand frame can include a pointed tip in the spline itself.
-// Short corrections within the nib do not establish a reliable tangent.
-fn spline_nib_join(a: Point, p: Point, b: Point, r: f32) -> Option<Path> {
-    let (u, v) = ((p - a).length(), (p - b).length());
-    if u.min(v) < 0.25 * r || u.max(v) < r || (p - a).dot(p - b) > 0.96 * u * v {
+// An acute corner of a pressure-sensitive round spline projects
+// past the circular cap. Leave wider bends to the normal outline.
+fn pressure_spline_join(a: Point, p: Point, b: Point, r: f32) -> Option<Path> {
+    let (u, v) = (p - a, p - b);
+    if u.dot(v) <= 0.5 * u.length() * v.length() {
         return None;
     }
-    // The observed freehand nib spans about 80% of the nominal diameter.
-    // pointed_join takes twice its horizontal radius for flat pens.
-    pointed_join(a, p, b, 1.6 * r, true)
+    pointed_join(a, p, b, r, false)
+}
+
+// Sample beyond the shorter flank only within the same smooth span.
+fn smooth_return(
+    stroke: VectorStroke<'_>,
+    i: usize,
+    a: Point,
+    p: Point,
+    b: Point,
+) -> Option<Point> {
+    let n = stroke.point_count() as usize;
+    if n < 4 {
+        return None;
+    }
+    let step = if (a - p).length() < (b - p).length() {
+        n - 1
+    } else {
+        1
+    };
+    let j = (i + step) % n;
+    if stroke.point(j)?.flags()?.is_corner() {
+        return None;
+    }
+    raster_point(stroke.point((j + step) % n)?.position()?)
+}
+
+// Flat spline pens distinguish a plain corner from a pointed one.
+// Bit 1 accompanies the corner bit on miters, including reversals
+// whose two flanks both fit inside the brush diameter.
+fn spline_nib_join(
+    a: Point,
+    p: Point,
+    b: Point,
+    (r, angle): (f32, f32),
+    flags: crate::VectorPointFlags,
+    knot_scale: Option<f32>,
+    beyond: Option<Point>,
+) -> Option<Path> {
+    if !flags.is_corner() || flags.raw() & 2 == 0 {
+        return None;
+    }
+    // Very short corrections can carry the same flags. Require both
+    // flanks to extend behind the apex along the bisector; a lateral
+    // correction alone cannot establish a pointed end.
+    let (left, right) = (p - a, p - b);
+    let (u, v) = (left.length(), right.length());
+    if u == 0. || v == 0. {
+        return None;
+    }
+    let cos_half = (0.5 + 0.5 * left.dot(right) / (u * v)).max(0.).sqrt();
+    if u.min(v) * cos_half < 0.15 * r {
+        return None;
+    }
+    // Use the same horizontal diameter as the adjoining pressure
+    // contour. For other flat pens retain the measured 80% width.
+    let diameter = knot_scale.unwrap_or(1.6) * r;
+    // A smooth return inside the nib can turn away by more than a
+    // radius at the very next knot. In that case the long flank sets
+    // the direction of the capped miter. Keep the original opening.
+    let direction = knot_scale.and(beyond).and_then(|q| {
+        let (long, short) = if u > v { (left, right) } else { (right, left) };
+        let cross = |a: Point, b: Point| a.x * b.y - a.y * b.x;
+        let bend = cross(short, p - q);
+        let radius = diameter * 0.5;
+        (u.min(v) < radius
+            && u.max(v) > diameter
+            && cos_half * cos_half > 0.96
+            && long.dot(p - q) > 0.
+            && bend * cross(long, short) > 0.
+            && bend.abs() > radius * u.min(v))
+        .then_some(long)
+    });
+    pointed_join_along(a, p, b, diameter, Some(angle), direction)
 }
 
 // A curved tail can end in a pointed join. Limit the extension at
 // acute angles so nearly parallel sides cannot create an unbounded spike.
 fn pointed_join(a: Point, p: Point, b: Point, r: f32, flat: bool) -> Option<Path> {
+    pointed_join_along(a, p, b, r, flat.then_some(0.), None)
+}
+
+fn pointed_join_along(
+    a: Point,
+    p: Point,
+    b: Point,
+    r: f32,
+    nib_angle: Option<f32>,
+    direction: Option<Point>,
+) -> Option<Path> {
+    let flat = nib_angle.is_some();
     let unit = |v: Point| {
         let d = v.x.hypot(v.y);
         (d > 0.).then(|| Point::from_xy(v.x / d, v.y / d))
@@ -435,10 +726,18 @@ fn pointed_join(a: Point, p: Point, b: Point, r: f32, flat: bool) -> Option<Path
     if !(0.001..1.).contains(&sine) || (flat && sine >= 0.5) {
         return None;
     }
+    let axis = if let Some(v) = direction {
+        unit(v)?
+    } else {
+        axis
+    };
     // The support of the elliptical nib in the normal direction is
     // smaller on a horizontal tail. Keep the bisector in canvas space.
-    let r = if flat {
-        r * 0.5 * axis.y.hypot(axis.x * 0.5)
+    let r = if let Some(angle) = nib_angle {
+        let (sin, cos) = angle.sin_cos();
+        let along = axis.x * cos + axis.y * sin;
+        let across = axis.y * cos - axis.x * sin;
+        r * 0.5 * across.hypot(along * 0.5)
     } else {
         r
     };
@@ -810,6 +1109,8 @@ mod tests {
                 Ok(Some(super::super::balloon::Pen {
                     aa,
                     flat: false,
+                    pressure_tip: false,
+                    angle: 0.,
                     dynamics: None,
                 }))
             },
@@ -989,6 +1290,92 @@ mod tests {
     }
 
     #[test]
+    fn centered_stream_uses_each_outer_span_for_its_taper() {
+        let body = stroke(
+            0x11,
+            5.,
+            0,
+            &[
+                point(4., 16.),
+                point(44., 16.),
+                point(64., 16.),
+                point(124., 16.),
+            ],
+        );
+        let vector = vector_data(&body);
+        let mut pixmap = Pixmap::new(128, 32).unwrap();
+        draw_tapered_ray(
+            &mut pixmap.as_mut(),
+            vector.strokes().next().unwrap(),
+            Transform::identity(),
+            Taper {
+                centered: true,
+                ratios: [0.5, 0.5],
+                hardness: 1.,
+            },
+        )
+        .unwrap();
+        // Full width after 20 px on the left and 30 px on the right.
+        assert_eq!(rgba(&pixmap, 25, 20)[3], 255);
+        assert_eq!(rgba(&pixmap, 93, 20)[3], 255);
+        assert_eq!(rgba(&pixmap, 108, 20)[3], 0);
+        assert_eq!(rgba(&pixmap, 8, 20)[3], 0);
+    }
+
+    #[test]
+    fn quadratic_speed_line_requires_straight_controls_and_tapers_both_ends() {
+        for y in [16., 24.] {
+            let mut a = point(4., 16.);
+            a.controls[0] = (32., y);
+            let body = stroke(0x21, 4., 0, &[a, point(60., 16.)]);
+            let vector = vector_data(&body);
+            let mut pixmap = Pixmap::new(64, 32).unwrap();
+            let result = draw_tapered_ray(
+                &mut pixmap.as_mut(),
+                vector.strokes().next().unwrap(),
+                Transform::identity(),
+                Taper {
+                    centered: false,
+                    ratios: [1., 1.],
+                    hardness: 1.,
+                },
+            );
+            assert_eq!(result.is_some(), y == 16.);
+            if result.is_some() {
+                assert_eq!(rgba(&pixmap, 32, 13)[3], 255);
+                for x in [6, 58] {
+                    assert_eq!(rgba(&pixmap, x, 13)[3], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_hardness_keeps_both_binary_ray_tips_visible() {
+        let body = stroke(0x11, 4., 0, &[point(4., 16.), point(124., 16.)]);
+        let vector = vector_data(&body);
+        for hardness in [0.95, 1.] {
+            let mut pixmap = Pixmap::new(128, 32).unwrap();
+            draw_tapered_ray(
+                &mut pixmap.as_mut(),
+                vector.strokes().next().unwrap(),
+                Transform::identity(),
+                Taper {
+                    centered: false,
+                    ratios: [0.5, 0.5],
+                    hardness,
+                },
+            )
+            .unwrap();
+            for x in [5, 122] {
+                assert_eq!(rgba(&pixmap, x, 16)[3] != 0, hardness == 0.95);
+                assert_eq!(rgba(&pixmap, x, 18)[3], 0);
+            }
+            assert_eq!(rgba(&pixmap, 64, 18)[3], 255);
+        }
+    }
+
+    #[test]
     fn focus_line_out_ratio_preserves_start_and_tapers_only_the_end() {
         let body = stroke(
             0x11,
@@ -1002,13 +1389,74 @@ mod tests {
             &mut pixmap.as_mut(),
             vector.strokes().next().unwrap(),
             Transform::identity(),
-            0.5,
+            Taper {
+                centered: false,
+                ratios: [0., 0.5],
+                hardness: 1.,
+            },
         )
         .unwrap();
         let width = |x| (0..32).filter(|&y| rgba(&pixmap, x, y)[3] != 0).count();
+        // The leading stamp extends past the center of the first point.
+        assert_ne!(rgba(&pixmap, 0, 16)[3], 0);
+        assert_eq!(rgba(&pixmap, 0, 14)[3], 0);
+        assert_eq!(rgba(&pixmap, 61, 16)[3], 0);
         assert_eq!(width(6), 8);
         assert_eq!(width(30), 8);
         assert!(width(32) > width(48) && width(48) > width(56));
+    }
+
+    #[test]
+    fn full_length_out_taper_matches_reversed_in_taper() {
+        let body = stroke(0x11, 6., 0, &[point(4., 16.), point(100., 16.)]);
+        let vector = vector_data(&body);
+        let widths = |ratios| {
+            let mut pixmap = Pixmap::new(104, 32).unwrap();
+            draw_tapered_ray(
+                &mut pixmap.as_mut(),
+                vector.strokes().next().unwrap(),
+                Transform::identity(),
+                Taper {
+                    centered: false,
+                    ratios,
+                    hardness: 1.,
+                },
+            )
+            .unwrap();
+            [20, 40, 60, 80].map(|x| {
+                let x = if ratios[0] > 0. { 103 - x } else { x };
+                (0..32).filter(|&y| rgba(&pixmap, x, y)[3] != 0).count()
+            })
+        };
+        assert_eq!(widths([0., 1.]), widths([1., 0.]));
+    }
+
+    #[test]
+    fn focus_line_start_and_end_use_independent_lengths() {
+        let body = stroke(0x11, 4., 0, &[point(4., 16.), point(60., 16.)]);
+        let vector = vector_data(&body);
+        for ratios in [[1., 0.], [0.3, 0.3]] {
+            let mut pixmap = Pixmap::new(64, 32).unwrap();
+            draw_tapered_ray(
+                &mut pixmap.as_mut(),
+                vector.strokes().next().unwrap(),
+                Transform::identity(),
+                Taper {
+                    centered: false,
+                    ratios,
+                    hardness: 1.,
+                },
+            )
+            .unwrap();
+            let width = |x| (0..32).filter(|&y| rgba(&pixmap, x, y)[3] != 0).count();
+            assert!(width(5) < width(32));
+            if ratios[1] > 0. {
+                assert_eq!(width(32), 8);
+                assert!(width(58) < width(32));
+            } else {
+                assert_eq!(width(58), 8);
+            }
+        }
     }
 
     #[test]
@@ -1028,6 +1476,75 @@ mod tests {
                 .count()
         };
         assert!(width(16) < width(32) && width(32) < width(48));
+    }
+
+    #[test]
+    fn translated_ribbon_interior_hides_only_overlapping_flat_pen_edges() {
+        use crate::render::balloon;
+        let data = vector_data(&rectangle(8));
+        let stroke = data.strokes().next().unwrap();
+        let path = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(16., 16., 32., 32.).unwrap());
+        let cover = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(32., 24., 24., 16.).unwrap());
+        let edges = balloon::flatten(&cover, Point::from_xy(5., 2.));
+        let mut canvas = Pixmap::new(64, 64).unwrap();
+        let mut union = balloon::Interiors::default();
+        balloon::outline(
+            &mut canvas.as_mut(),
+            &path,
+            Transform::from_translate(5., 2.),
+            (4., stroke, None),
+            balloon::Pen {
+                aa: 0,
+                flat: true,
+                pressure_tip: false,
+                angle: 0.,
+                dynamics: None,
+            },
+            (stroke.style().unwrap().main_color(), 1.),
+            &mut union,
+        );
+        union.flush_against(&mut canvas.as_mut(), &[&edges]);
+        assert_eq!(rgba(&canvas, 53, 34)[3], 0);
+        assert_eq!(rgba(&canvas, 53, 21)[3], 255);
+        assert_eq!(rgba(&canvas, 21, 34)[3], 255);
+    }
+
+    #[test]
+    fn dense_spline_preserves_pen_profile() {
+        for flat in [true, false] {
+            let points: Vec<_> = (0..128)
+                .map(|i| {
+                    let (sin, cos) = (f64::from(i) * std::f64::consts::TAU / 128.).sin_cos();
+                    let mut p = point(48. + 32. * cos, 48. + 32. * sin);
+                    if !flat && cos < -0.5 {
+                        p.width = 0.25;
+                    }
+                    p
+                })
+                .collect();
+            let mut canvas = Pixmap::new(96, 96).unwrap();
+            let stats = draw_vector(
+                &mut canvas.as_mut(),
+                &vector_data(&stroke(0x188, 8., 0, &points)),
+                Transform::identity(),
+                None,
+                |_, _| {
+                    Ok(Some(super::super::balloon::Pen {
+                        aa: 0,
+                        flat,
+                        pressure_tip: false,
+                        angle: 0.,
+                        dynamics: None,
+                    }))
+                },
+            )
+            .unwrap();
+            assert_eq!((stats.drawn, stats.skipped), (1, 0));
+            let black = [0, 0, 0, 255];
+            let horizontal = (0..32).filter(|&x| rgba(&canvas, x, 48) == black).count();
+            let vertical = (0..32).filter(|&y| rgba(&canvas, 48, y) == black).count();
+            assert_eq!((horizontal, vertical), if flat { (8, 4) } else { (4, 16) });
+        }
     }
 
     #[test]
@@ -1054,6 +1571,8 @@ mod tests {
                 Ok(Some(super::super::balloon::Pen {
                     aa: 0,
                     flat: true,
+                    pressure_tip: false,
+                    angle: 0.,
                     dynamics: None,
                 }))
             },
@@ -1094,14 +1613,169 @@ mod tests {
     }
 
     #[test]
-    fn spline_nib_distinguishes_an_exposed_tip_from_a_short_correction() {
+    fn spline_nib_distinguishes_a_point_from_a_plain_corner() {
         let a = Point::from_xy(-8., -30.);
         let p = Point::from_xy(0., 0.);
         let b = Point::from_xy(2., -6.);
-        let tip = spline_nib_join(a, p, b, 8.).unwrap();
-        assert!(tip.bounds().bottom() > 16.);
-        assert!(spline_nib_join(a, p, Point::from_xy(0.5, -1.5), 8.).is_none());
-        assert!(spline_nib_join(a, p, Point::from_xy(-4., -15.), 8.).is_none());
+        let join = |bits| {
+            spline_nib_join(
+                a,
+                p,
+                b,
+                (8., 0.),
+                crate::VectorPointFlags::from_raw(bits),
+                None,
+                None,
+            )
+        };
+        assert!(join(3).unwrap().bounds().bottom() > 16.);
+        assert!(join(1).is_none());
+        assert!(join(2).is_none());
+        assert!(join(0x4000_0003).is_some());
+    }
+
+    #[test]
+    fn flat_pressure_tip_uses_contour_width_without_moving_the_corner() {
+        let tip = |scale| {
+            spline_nib_join(
+                Point::from_xy(-1., -16.),
+                Point::default(),
+                Point::from_xy(1., -16.),
+                (8., 0.),
+                crate::VectorPointFlags::from_raw(3),
+                Some(scale),
+                None,
+            )
+            .unwrap()
+            .bounds()
+        };
+        assert_eq!(tip(2.).bottom(), 40.);
+        assert_eq!(tip(1.).bottom(), 20.);
+        assert_eq!(tip(1.).width(), 8.);
+        assert_eq!(tip(2.).top(), 0.);
+    }
+
+    #[test]
+    fn capped_pressure_miter_follows_the_long_flank_at_a_tight_return() {
+        let long = Point::from_xy(0., -40.);
+        let short = Point::from_xy(1., -4.);
+        let flags = crate::VectorPointFlags::from_raw(3);
+        for (a, b) in [(long, short), (short, long)] {
+            let apex = |q| {
+                spline_nib_join(a, Point::default(), b, (10., 0.), flags, Some(2.), q)
+                    .unwrap()
+                    .points()[1]
+            };
+            assert_eq!(
+                apex(Some(Point::from_xy(30., -20.))),
+                Point::from_xy(0., 50.)
+            );
+            assert!(apex(None).x < 0.);
+            assert_eq!(apex(Some(Point::from_xy(5., -20.))), apex(None));
+            assert_eq!(apex(Some(Point::from_xy(-30., -20.))), apex(None));
+        }
+    }
+
+    #[test]
+    fn flat_tip_requires_both_flanks_to_recede_from_the_apex() {
+        let apex = Point::default();
+        let flags = crate::VectorPointFlags::from_raw(3);
+        let a = Point::from_xy(-5., -10.);
+        let b = Point::from_xy(0.72, -1.36);
+        assert!(b.length() > 1.5);
+        for (a, b) in [(a, b), (b, a)] {
+            assert!(spline_nib_join(a, apex, b, (10., 0.), flags, None, None).is_none());
+            assert!(spline_nib_join(a, apex, b, (8., 0.), flags, None, None).is_some());
+        }
+    }
+
+    #[test]
+    fn round_spline_tip_follows_pressure_and_manual_width() {
+        let curve = super::super::balloon::SizeCurve::Pressure {
+            floor: 0.5,
+            control: [0.5, 0.5],
+            flat: false,
+            speed_taper: false,
+            speed_limit: None,
+        };
+        let mut record = [0_u8; 88];
+        record[36..40].copy_from_slice(&0.25_f32.to_be_bytes());
+        let apex = Point::from_xy(0., 0.);
+        let a = Point::from_xy(-2., -30.);
+        let b = Point::from_xy(2., -30.);
+        let extent = |raw: &[u8]| {
+            pressure_spline_join(a, apex, b, 8. * curve.knot_scale(raw))
+                .unwrap()
+                .bounds()
+                .bottom()
+        };
+        assert_eq!(extent(&record), 20.);
+        record[34] = 0x10;
+        assert_eq!(extent(&record), 32.);
+        assert!(pressure_spline_join(a, apex, Point::from_xy(30., 0.), 8.).is_none());
+    }
+
+    #[test]
+    fn spline_reversal_with_one_long_flank_keeps_a_bounded_point() {
+        let p = Point::from_xy(0., 0.);
+        let long = Point::from_xy(0., -40.);
+        let short = Point::from_xy(0.02, -1.75);
+        for (a, b) in [(long, short), (short, long)] {
+            let tip = spline_nib_join(
+                a,
+                p,
+                b,
+                (10., 0.),
+                crate::VectorPointFlags::from_raw(3),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!((39.9..=40.).contains(&tip.bounds().bottom()));
+        }
+        assert!(
+            spline_nib_join(
+                long,
+                p,
+                Point::from_xy(0., -4.),
+                (10., 0.),
+                crate::VectorPointFlags::from_raw(3),
+                None,
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn acute_spline_tip_can_have_two_short_flanks() {
+        let apex = Point::from_xy(0., 0.);
+        // Both chords are shorter than the radius. They still define
+        // distinct directions and the miter must stay bounded.
+        let tip = spline_nib_join(
+            Point::from_xy(-0.4, -3.),
+            apex,
+            Point::from_xy(0.4, -3.),
+            (12., 0.),
+            crate::VectorPointFlags::from_raw(3),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(tip.bounds().bottom() > 12.);
+        assert!(tip.bounds().bottom() <= 48.01);
+        assert!(
+            spline_nib_join(
+                Point::from_xy(-0.1, -3.),
+                apex,
+                Point::from_xy(0.1, -3.),
+                (12., 0.),
+                crate::VectorPointFlags::from_raw(3),
+                None,
+                None
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -1171,6 +1845,8 @@ mod tests {
                 Ok(Some(super::super::balloon::Pen {
                     aa: 0,
                     flat: false,
+                    pressure_tip: false,
+                    angle: 0.,
                     dynamics: None,
                 }))
             },
@@ -1220,6 +1896,8 @@ mod tests {
                 Ok(Some(super::super::balloon::Pen {
                     aa: 0,
                     flat: false,
+                    pressure_tip: false,
+                    angle: 0.,
                     dynamics: None,
                 }))
             },
@@ -1271,6 +1949,8 @@ mod tests {
                 Ok(Some(super::super::balloon::Pen {
                     aa: 0,
                     flat: false,
+                    pressure_tip: false,
+                    angle: 0.,
                     dynamics: None,
                 }))
             },
@@ -1304,6 +1984,220 @@ mod tests {
     }
 
     #[cfg(feature = "image")]
+    #[test]
+    fn only_a_declared_empty_vector_is_a_blank_drawing() {
+        let (clip, database) = clip_fixture(&[0]);
+        let db = database.connection();
+        db.execute("DELETE FROM VectorObjectList", []).unwrap();
+        let read =
+            || crate::render::objects::LayerObjects::read(&database, 3, clip.limits()).unwrap();
+        assert!(read().is_none());
+        db.execute(
+            "UPDATE Layer SET DrawToRenderOffscreenType=10 WHERE MainId=3",
+            [],
+        )
+        .unwrap();
+        assert!(read().is_some());
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn shared_ruler_scope_on_a_folder_is_editing_only() {
+        let (mut clip, database) = clip_fixture(&[0]);
+        let db = database.connection();
+        db.execute(
+            "UPDATE Layer SET LayerFolder=1, LayerEffectAttached=0, LayerEffectInfo=NULL,
+            DrawToRenderOffscreenType=NULL, LayerOffsetX=0 WHERE MainId=3",
+            [],
+        )
+        .unwrap();
+        let mut render =
+            || clip.render_canvas_from_database(&database, 2, crate::RenderOptions::default());
+        let plain = render().unwrap();
+        db.execute("UPDATE Layer SET LayerVisibility=5 WHERE MainId=3", [])
+            .unwrap();
+        assert!(render().is_err());
+        db.execute("UPDATE Layer SET RulerRange=2 WHERE MainId=3", [])
+            .unwrap();
+        assert_eq!(plain.image.pixels(), render().unwrap().image.pixels());
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn frame_border_moves_with_mask_even_when_bitmap_origin_cancels_it() {
+        let body = stroke(
+            0x1118,
+            1.,
+            0,
+            &[
+                point(6., 8.),
+                point(21., 8.),
+                point(21., 18.),
+                point(6., 18.),
+            ],
+        );
+        let (mut clip, db) = clip_fixture(&body);
+        db.connection().execute(
+            "UPDATE Layer SET LayerFolder=1,LayerMasking=114,LayerVisibility=3,LayerEffectAttached=0,LayerEffectInfo=NULL,LayerOffsetX=0,LayerMaskOffsetX=-2,LayerMaskOffsetY=5,LayerMaskOffscrOffsetX=2,LayerMaskOffscrOffsetY=-5 WHERE MainId=3",[]).unwrap();
+        let page = clip
+            .render_canvas_from_database(&db, 2, crate::RenderOptions::default())
+            .unwrap();
+        let alpha = |x: usize, y: usize| page.image.pixels()[(y * 32 + x) * 4 + 3];
+        assert_eq!(alpha(4, 15), 255);
+        assert_eq!(alpha(12, 13), 255);
+        assert_eq!(alpha(12, 8), 0);
+        assert_eq!(alpha(8, 15), 0);
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn fill_only_frame_does_not_draw_its_saved_pen() {
+        for (paint, expected) in [(0x120_u32, 0), (0x130, 255)] {
+            let mut body = stroke(
+                0x3118,
+                2.,
+                0,
+                &[
+                    point(5., 6.),
+                    point(24., 6.),
+                    point(24., 20.),
+                    point(5., 20.),
+                ],
+            );
+            body[76..80].copy_from_slice(&paint.to_be_bytes());
+            body[80..84].copy_from_slice(&1_u32.to_be_bytes());
+            let (mut clip, db) = clip_fixture(&body);
+            db.connection().execute(
+                "UPDATE Layer SET LayerFolder=1,LayerMasking=114,LayerVisibility=3,LayerEffectAttached=0,LayerEffectInfo=NULL,LayerOffsetX=0 WHERE MainId=3",[]).unwrap();
+            let page = clip
+                .render_canvas_from_database(&db, 2, crate::RenderOptions::default())
+                .unwrap();
+            for x in [4, 5] {
+                assert_eq!(page.image.pixels()[(12 * 32 + x) * 4 + 3], expected);
+            }
+        }
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn white_only_frame_suppresses_black_outline() {
+        let mut body = stroke(
+            0x3118,
+            2.,
+            0,
+            &[
+                point(5., 6.),
+                point(24., 6.),
+                point(24., 20.),
+                point(5., 20.),
+            ],
+        );
+        body[76..80].copy_from_slice(&0x130_u32.to_be_bytes());
+        let (mut clip, db) = clip_fixture(&body);
+        for black in [0, 1] {
+            db.connection().execute(
+                "UPDATE Layer SET LayerFolder=1,LayerMasking=114,LayerVisibility=3,
+                 LayerEffectAttached=0,LayerEffectInfo=NULL,LayerOffsetX=0,ComicFrameColorTypeIndex=2,
+                 ComicFrameColorTypeWhiteChecked=1,ComicFrameColorTypeBlackChecked=?1 WHERE MainId=3",
+                [black],
+            ).unwrap();
+            let page = clip
+                .render_canvas_from_database(&db, 2, crate::RenderOptions::default())
+                .unwrap();
+            assert_eq!(page.image.pixels()[(12 * 32 + 4) * 4 + 3], black * 255);
+        }
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn frame_fill_must_resolve_in_the_same_canvas_as_its_pen() {
+        let mut body = stroke(
+            0x3118,
+            2.,
+            0,
+            &[
+                point(5., 6.),
+                point(24., 6.),
+                point(24., 20.),
+                point(5., 20.),
+            ],
+        );
+        for (offset, value) in [(76, 0x130_u32), (80, 1), (84, 2)] {
+            body[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        let (mut clip, db) = clip_fixture(&body);
+        db.connection()
+            .execute_batch(
+                "UPDATE Layer SET LayerFolder=1,LayerMasking=114,LayerVisibility=3,
+             LayerEffectAttached=0,LayerEffectInfo=NULL,LayerOffsetX=0 WHERE MainId=3;
+             INSERT INTO BrushStyle VALUES(2,1);
+             INSERT INTO FillStyle VALUES(1,2);",
+            )
+            .unwrap();
+        for expected in [0, 255] {
+            let page = clip
+                .render_canvas_from_database(&db, 2, crate::RenderOptions::default())
+                .unwrap();
+            assert_eq!(page.image.pixels()[(12 * 32 + 4) * 4 + 3], expected);
+            db.connection()
+                .execute("UPDATE FillStyle SET CanvasId=2", [])
+                .unwrap();
+        }
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn linked_frame_border_survives_disabling_its_mask() {
+        let body = stroke(
+            0x1118,
+            1.,
+            0,
+            &[
+                point(6., 8.),
+                point(21., 8.),
+                point(21., 18.),
+                point(6., 18.),
+            ],
+        );
+        let (mut clip, db) = clip_fixture(&body);
+        db.connection().execute(
+            "UPDATE Layer SET LayerFolder=1,LayerMasking=114,LayerVisibility=1,
+             VectorNormalBalloonIndex=1,LayerEffectAttached=0,LayerEffectInfo=NULL,LayerOffsetX=0 WHERE MainId=3",
+            [],
+        ).unwrap();
+        let page = clip
+            .render_canvas_from_database(&db, 2, crate::RenderOptions::default())
+            .unwrap();
+        assert_eq!(page.image.pixels()[(12 * 32 + 6) * 4 + 3], 255);
+        assert_eq!(page.image.pixels()[(12 * 32 + 10) * 4 + 3], 0);
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn disabled_frame_skips_its_stored_contour() {
+        let (mut clip, database) = clip_fixture(&[0]);
+        database.connection().execute(
+            "UPDATE Layer SET LayerFolder=1, LayerMasking=114, LayerEffectAttached=0, LayerEffectInfo=NULL, LayerOffsetX=0 WHERE MainId=3", []
+        ).unwrap();
+        let render = |clip: &mut ClipFile<Cursor<Vec<u8>>>| {
+            clip.render_canvas_from_database(&database, 2, crate::RenderOptions::default())
+        };
+        let page = render(&mut clip).unwrap();
+        assert!(
+            page.image
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|rgba| rgba[3] == 0)
+        );
+        database
+            .connection()
+            .execute("UPDATE Layer SET LayerVisibility=3 WHERE MainId=3", [])
+            .unwrap();
+        assert!(render(&mut clip).is_err());
+    }
+
     #[test]
     fn exports_uncached_balloon_with_layer_border_through_the_canvas_compositor() {
         let body = stroke(
@@ -1473,6 +2367,77 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn transparent_balloon_keeps_its_unpainted_contour() {
+        let mut body = stroke(
+            0x3118,
+            0.,
+            0,
+            &[
+                point(1., 1.),
+                point(12., 2.),
+                point(20., 14.),
+                point(15., 22.),
+                point(2., 18.),
+            ],
+        );
+        body[72..76].copy_from_slice(&1u32.to_be_bytes());
+        body[76..80].copy_from_slice(&0x160u32.to_be_bytes());
+        body[84..88].fill(0);
+        let (image, stats) = render(body, Transform::identity());
+        assert_eq!((stats.drawn, stats.skipped), (1, 0));
+        assert!(image.data().iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn converted_taper_tolerates_roundoff_at_zero_pressure() {
+        let mut start = point(5., 16.);
+        start.controls[0] = (16., 16.);
+        let mut bytes = stroke(0x2021, 8., 0, &[start, point(27., 16.)]);
+        bytes.splice(76..76, 2u32.to_be_bytes());
+        bytes[0..4].copy_from_slice(&92u32.to_be_bytes());
+        bytes[4..8].copy_from_slice(&76u32.to_be_bytes());
+        bytes[128..132].copy_from_slice(&0.75f32.to_be_bytes());
+        let mut draw = |w: f32| {
+            bytes[232..236].copy_from_slice(&w.to_be_bytes());
+            render(bytes.clone(), Transform::identity()).0
+        };
+        let zero = draw(0.);
+        assert_eq!(rgba(&zero, 5, 12)[3], 255);
+        assert_eq!(rgba(&zero, 26, 12)[3], 0);
+        assert_eq!(draw(-f32::EPSILON / 16.).data(), zero.data());
+        assert_ne!(draw(-0.25).data(), zero.data());
+    }
+
+    #[test]
+    fn converted_quadratic_uses_local_radius_instead_of_average_width() {
+        let mut start = point(5., 16.);
+        start.controls[0] = (16., 16.);
+        let mut bytes = stroke(0x2021, 8., 0, &[start, point(27., 16.)]);
+        bytes.splice(76..76, 2u32.to_be_bytes());
+        bytes[0..4].copy_from_slice(&92u32.to_be_bytes());
+        bytes[4..8].copy_from_slice(&76u32.to_be_bytes());
+        for (record, multiplier) in bytes[92..]
+            .as_chunks_mut::<104>()
+            .0
+            .iter_mut()
+            .zip([0.125f32, 0.75])
+        {
+            record[36..40].copy_from_slice(&multiplier.to_be_bytes());
+        }
+        // Converted pen records also carry local pressure when a brush is assigned.
+        for brush in [0u32, 1] {
+            bytes[72..76].copy_from_slice(&brush.to_be_bytes());
+            let (image, stats) = render(bytes.clone(), Transform::identity());
+            assert_eq!((stats.drawn, stats.skipped), (1, 0));
+            assert_eq!(rgba(&image, 5, 12)[3], 0);
+            assert_eq!(rgba(&image, 26, 12)[3], 255);
+            assert_eq!(rgba(&image, 16, 13)[3], 255);
+            assert_eq!(rgba(&image, 16, 10)[3], 0);
+            assert!((5..28).all(|x| rgba(&image, x, 16)[3] == 255));
+        }
+    }
+
     fn render(body: Vec<u8>, transform: Transform) -> (Pixmap, VectorRenderStats) {
         let vector = vector_data(&body);
         let mut pixmap = Pixmap::new(32, 32).unwrap();
@@ -1561,7 +2526,9 @@ mod tests {
         let connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE VectorObjectList (MainId INTEGER, CanvasId INTEGER, LayerId INTEGER, VectorData BLOB);
+                "CREATE TABLE BrushStyle(CanvasId INTEGER,MainId INTEGER);
+                 CREATE TABLE FillStyle(CanvasId INTEGER,MainId INTEGER);
+                 CREATE TABLE VectorObjectList (MainId INTEGER, CanvasId INTEGER, LayerId INTEGER, VectorData BLOB);
                  CREATE TABLE ExternalChunk (ExternalID BLOB, Offset INTEGER);
                  CREATE TABLE Project (ProjectInternalVersion TEXT, ProjectCanvas INTEGER);
                  INSERT INTO Project VALUES ('test', 2);
@@ -1578,6 +2545,15 @@ mod tests {
                     LayerOffsetX INTEGER, LayerOffsetY INTEGER);
                  INSERT INTO Layer VALUES (1, 2, 'root', 256, 256, 0, 0, 0, 0, 1, 1, 0, 3, 0, 0, 0, 0);
                  INSERT INTO Layer VALUES (3, 2, 'balloon', 0, 256, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0);
+                 ALTER TABLE Layer ADD COLUMN VectorNormalBalloonIndex INTEGER;
+                 ALTER TABLE Layer ADD COLUMN ComicFrameColorTypeIndex INTEGER;
+                 ALTER TABLE Layer ADD COLUMN ComicFrameColorTypeBlackChecked INTEGER;
+                 ALTER TABLE Layer ADD COLUMN ComicFrameColorTypeWhiteChecked INTEGER;
+                 ALTER TABLE Layer ADD COLUMN LayerMaskOffsetX INTEGER DEFAULT 0;
+                 ALTER TABLE Layer ADD COLUMN LayerMaskOffsetY INTEGER DEFAULT 0;
+                 ALTER TABLE Layer ADD COLUMN LayerMaskOffscrOffsetX INTEGER DEFAULT 0;
+                 ALTER TABLE Layer ADD COLUMN LayerMaskOffscrOffsetY INTEGER DEFAULT 0;
+                 ALTER TABLE Layer ADD COLUMN RulerRange INTEGER;
                  ALTER TABLE Layer ADD COLUMN FilterLayerV132 INTEGER;
                  ALTER TABLE Layer ADD COLUMN FilterLayerColorMixingInfo INTEGER;
                  ALTER TABLE Layer ADD COLUMN GradationFillColorMixingInfo INTEGER;

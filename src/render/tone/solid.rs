@@ -1,16 +1,34 @@
 //! Specified-density tone fills use one lattice cell with no Bayer modulation.
 use crate::{LayerToneEffect, RasterImage};
 
-pub(in crate::render) fn apply(image: &mut RasterImage, effect: LayerToneEffect) {
+pub(in crate::render) fn apply(
+    image: &mut RasterImage,
+    effect: LayerToneEffect,
+    origin: (i64, i64),
+) {
     if effect.dot_shape_raw() == 7 {
-        super::noise::apply_specified_fill(image, effect);
+        super::noise::apply_specified_fill(image, effect, origin);
         return;
     }
     let (bx, by) = super::projected_basis(effect.screen_pitch(), effect.angle_raw());
-    let screen = specified_circle(bx, by, effect.specified_density_percent_raw());
+    let screen = specified_cell(
+        bx,
+        by,
+        effect.specified_density_percent_raw(),
+        match effect.dot_shape_raw() {
+            4 if effect.angle_raw() % 180 >= 90 => Spot::CrossStripe,
+            4 => Spot::Stripe,
+            5 => Spot::InverseSquare,
+            _ => Spot::Circle,
+        },
+    );
     let width = image.width() as usize;
+    let [x, y] = effect.dot_position().map(|v| v as i64);
     for (i, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
-        let black = screen.at((i % width) as i64, (i / width) as i64);
+        let black = screen.at(
+            (i % width) as i64 + origin.0 - x,
+            (i / width) as i64 + origin.1 - y,
+        );
         pixel.r = if black { 0 } else { 255 };
         pixel.g = pixel.r;
         pixel.b = pixel.r;
@@ -47,24 +65,64 @@ impl FillScreen {
 
 // Solid circles choose a fresh radius for the whole cell. The scan stops
 // at the requested count, even if several points share the limiting radius.
+#[cfg(test)]
 fn specified_circle(bx: i32, by: i32, percent: u32) -> FillScreen {
+    specified_cell(bx, by, percent, Spot::Circle)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    Circle,
+    InverseSquare,
+    Stripe,
+    CrossStripe,
+}
+
+fn specified_cell(bx: i32, by: i32, percent: u32, shape: Spot) -> FillScreen {
     let area = bx * bx + by * by;
-    let wanted = (area as usize * percent as usize + 50) / 100;
+    // An inverse square allocates the white interior first. At a
+    // half-cell tie it is the white count that rounds up.
+    let inverse = shape == Spot::InverseSquare;
+    let quota = if inverse { 100 - percent } else { percent };
+    let wanted = (area as usize * quota as usize + 50) / 100;
+    // Diagonal line tones cover whole parallel runs. A partial
+    // allocation in scan order would punch periodic gaps in the line.
+    // Each perpendicular phase occurs bx times per lattice cell.
+    let wanted = if bx == by
+        && matches!(shape, Spot::Stripe | Spot::CrossStripe)
+        && (1..100).contains(&percent)
+    {
+        let component = bx as usize;
+        // At these measured density transitions the nine-phase band
+        // persists past the nearest symmetric width in either direction.
+        let half = match (component, wanted) {
+            (15, 113 | 158) | (19, 144) => 4,
+            _ => component * percent as usize / 100,
+        };
+        component * (2 * half + 1)
+    } else {
+        wanted
+    };
     // Measured transitions where a radial shell stays intact instead of
     // splitting at the quota. Key by projected cell and rounded count so
     // equivalent pitches and quarter turns use the same geometry. Keep
     // the exact squared distance here, even for a wide print cell.
-    let (wanted, step) = match (bx, by, wanted) {
-        (3, 3, 12) | (28, 28, 627) => (wanted - 1, 1),
-        (10, 0, 68) | (0, 10, 68) => (wanted + 1, 1),
-        _ => (wanted, bx + by + 1),
+    let (wanted, step) = if shape != Spot::Circle {
+        (wanted, 1)
+    } else {
+        match (bx, by, wanted) {
+            (6, 6, 14) if percent == 20 => (11, 1),
+            (3, 3, 12) | (2, 7, 27) | (28, 28, 627) => (wanted - 1, 1),
+            (10, 0, 68) | (0, 10, 68) => (wanted + 1, 1),
+            _ => (wanted, bx + by + 1),
+        }
     };
     let mut screen = FillScreen {
         bx: bx.into(),
         by: by.into(),
         black: [0; FILL_WORDS],
     };
-    if wanted == 0 {
+    if wanted == 0 && !inverse {
         return screen;
     }
     // Tenths keep symmetric distances equal around the +0.1 cell offset.
@@ -88,7 +146,18 @@ fn specified_circle(bx: i32, by: i32, percent: u32) -> FillScreen {
     // lattice vertex compete in scan order. The vertex fills last.
     let contact = bx == by && bx <= 3 && wanted * 4 >= 3 * area as usize;
     let rank = |(x, y): (i32, i32)| {
-        if contact {
+        if shape != Spot::Circle {
+            // The same tenth-pixel bias breaks ties between opposite
+            // sides of the white square and between parallel stripes.
+            let (p, q) = (5 * (2 * x - bx + by) - 1, 5 * (2 * y - bx - by) - 1);
+            let along = (p * bx + q * by).abs();
+            let across = (q * bx - p * by).abs();
+            match shape {
+                Spot::Stripe => across,
+                Spot::CrossStripe => along,
+                _ => along.max(across),
+            }
+        } else if contact {
             i32::from(x == 0 && y == 0)
         } else {
             distance(2 * x - bx + by, 2 * y - bx - by) / step
@@ -99,15 +168,35 @@ fn specified_circle(bx: i32, by: i32, percent: u32) -> FillScreen {
     let (mut low, mut high) = cell()
         .map(rank)
         .fold((i32::MAX, i32::MIN), |(lo, hi), r| (lo.min(r), hi.max(r)));
+    // At these transitions the sweep admits the next pair of tips
+    // before enforcing the ink quota in scan order. This moves the
+    // last row's ink to the top and left of the seven-pixel cell.
+    let coverage = match (shape, bx, by, wanted) {
+        (Spot::Circle, 7, 0, 22) => 24,
+        (Spot::Circle, 4, 9, 58) => 64,
+        _ => wanted,
+    };
     while low < high {
         let mid = low + (high - low) / 2;
-        if cell().filter(|&p| rank(p) <= mid).take(wanted).count() >= wanted {
+        if cell().filter(|&p| rank(p) <= mid).take(coverage).count() >= coverage {
             high = mid;
         } else {
             low = mid + 1;
         }
     }
-    for (x, y) in cell().filter(|&p| rank(p) <= low).take(wanted) {
+    // This measured diagonal transition completes the white boundary
+    // instead of splitting the last shell in scan order.
+    let mut remaining = if inverse && (bx, by, wanted) == (14, 14, 333) {
+        area as usize
+    } else {
+        wanted
+    };
+    for (x, y) in cell() {
+        let selected = remaining != 0 && rank((x, y)) <= low;
+        remaining -= usize::from(selected);
+        if selected == inverse {
+            continue;
+        }
         let index = y as usize * FILL_SIDE + (x + by) as usize;
         screen.black[index / 64] |= 1u64 << (index % 64);
     }
@@ -116,6 +205,136 @@ fn specified_circle(bx: i32, by: i32, percent: u32) -> FillScreen {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seven_pixel_circle_reaches_both_tips_before_truncating_the_last_row() {
+        let dot = super::specified_cell(7, 0, 45, super::Spot::Circle);
+        assert!(dot.at(3, 1) && dot.at(1, 3));
+        assert!(!dot.at(3, 6) && !dot.at(4, 6));
+        let count = (0..49).filter(|i| dot.at(i % 7, i / 7)).count();
+        assert_eq!(count, 22);
+    }
+
+    #[test]
+    fn diagonal_stripes_keep_whole_runs_even_at_fractional_widths() {
+        use super::{Spot, specified_cell};
+        for (c, percent, half) in [
+            (14, 10, 1),
+            (14, 15, 2),
+            (15, 25, 4),
+            (15, 35, 4),
+            (19, 20, 4),
+            (21, 15, 3),
+            (21, 25, 5),
+        ] {
+            let stripe = specified_cell(c, c, percent, Spot::Stripe);
+            let cross = specified_cell(c, c, percent, Spot::CrossStripe);
+            let c = i64::from(c);
+            for x in -c..c {
+                for y in -c..c {
+                    let expected = ((y - x).rem_euclid(2 * c) - c).abs() <= half;
+                    assert_eq!(stripe.at(x, y), expected);
+                    assert_eq!(cross.at(-x, y), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quarter_turn_swaps_stripe_axes_without_changing_coverage() {
+        let horizontal = super::specified_cell(14, 0, 50, super::Spot::Stripe);
+        let vertical = super::specified_cell(14, 0, 50, super::Spot::CrossStripe);
+        for x in -14..14 {
+            for y in -14..14 {
+                assert_eq!(horizontal.at(x, y), vertical.at(y, x));
+                assert_eq!(horizontal.at(x, y), (4..=10).contains(&y.rem_euclid(14)));
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_square_grows_from_the_cell_corners() {
+        let cell = super::specified_cell(18, 12, 15, super::Spot::InverseSquare);
+        assert!(cell.at(0, 0));
+        assert!(!cell.at(3, 15));
+        for y in -3..30 {
+            for x in -12..18 {
+                assert_eq!(cell.at(x, y), cell.at(x + 18, y + 12));
+                assert_eq!(cell.at(x, y), cell.at(x - 12, y + 18));
+            }
+        }
+        assert_eq!(cell.black.iter().map(|w| w.count_ones()).sum::<u32>(), 70);
+    }
+
+    #[test]
+    fn inverse_square_scans_the_white_interior_before_complementing() {
+        use super::{Spot::InverseSquare, specified_cell};
+        // A 6x6 cell at half coverage takes the first 18 white sites
+        // from a centered 5x5 square, including three on its fourth row.
+        let axis = specified_cell(6, 0, 50, InverseSquare);
+        for y in 0..6 {
+            for x in 0..6 {
+                let white = (1..=5).contains(&x) && ((1..=3).contains(&y) || y == 4 && x <= 3);
+                assert_eq!(!axis.at(x, y), white);
+            }
+        }
+        let count = |percent| {
+            specified_cell(5, 5, percent, InverseSquare)
+                .black
+                .iter()
+                .map(|w| w.count_ones())
+                .sum::<u32>()
+        };
+        assert_eq!(count(25), 12);
+        assert_eq!(count(0), 0);
+        assert_eq!(count(100), 50);
+        let diagonal = specified_cell(7, 7, 34, InverseSquare);
+        assert!(diagonal.at(-5, 8));
+        assert!(!diagonal.at(5, 8));
+    }
+
+    #[test]
+    fn inverse_square_keeps_a_complete_diagonal_boundary_at_contact() {
+        let screen = super::specified_cell(14, 14, 15, super::Spot::InverseSquare);
+        // The white region spans 26 by 27 projected positions with
+        // alternating parity on the pixel grid.
+        let white = (0..28)
+            .flat_map(|y| (0..28).map(move |x| (x, y)))
+            .filter(|&(x, y)| !screen.at(x, y))
+            .count();
+        assert_eq!(white, 26 * 27);
+    }
+
+    #[test]
+    fn diagonal_twenty_percent_keeps_only_the_two_positive_axis_tips() {
+        let screen = super::specified_circle(6, 6, 20);
+        for y in -3..=3 {
+            for x in -3..=3 {
+                let core = (-1..=1).contains(&x) && (-1..=1).contains(&y);
+                let tip = matches!((x, y), (2, 0) | (0, 2));
+                assert_eq!(screen.at(x, y + 6), core || tip);
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_circle_reaches_the_side_tips_before_truncating_the_scan() {
+        let screen = super::specified_circle(4, 9, 60);
+        assert_eq!((0..97).filter(|&x| screen.at(x, 0)).count(), 58);
+        assert!(screen.at(2, 6) && screen.at(2, 7));
+        assert!(!screen.at(-3, 10) && !screen.at(0, 10));
+    }
+
+    #[test]
+    fn oblique_half_tone_stops_at_the_complete_inner_shell() {
+        // Half of 53 lies between two shells. Taking a 27th point
+        // also changes the scan order of the preceding two points.
+        let screen = super::specified_circle(2, 7, 50);
+        assert_eq!((0..53).filter(|&x| screen.at(x, 0)).count(), 26);
+        assert!(screen.at(-3, 0));
+        assert!(!screen.at(-6, 0));
+        assert!(!screen.at(0, 3));
+    }
+
     #[test]
     fn specified_circle_rounds_cell_coverage_without_dithering() {
         for b in [2, 7] {

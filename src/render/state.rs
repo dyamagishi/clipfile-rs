@@ -140,7 +140,7 @@ impl RenderState {
         if self.omit_drafts && db.schema().has_column("Layer", "OutputAttribute") {
             let mut q = db
                 .connection()
-                .prepare("SELECT MainId FROM Layer WHERE CanvasId=?1 AND OutputAttribute=1")?;
+                .prepare("SELECT MainId FROM Layer WHERE CanvasId=?1 AND (OutputAttribute=1 OR (LayerType=800 AND OutputAttribute=3) OR (LayerType=513 AND OutputAttribute=2))")?;
             for id in q.query_map([canvas], |r| r.get::<_, i64>(0))? {
                 changes.insert(id?, (false, None));
             }

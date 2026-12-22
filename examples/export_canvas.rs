@@ -1,6 +1,9 @@
 //! Strict experimental static canvas reconstruction.
 use clipfile::{ClipFile, PaperPolicy, RenderOptions};
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use image::{
+    ExtendedColorType, ImageEncoder,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use std::{
     env,
     fs::{File, OpenOptions},
@@ -9,11 +12,12 @@ use std::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
-    const USAGE: &str = "usage: export_canvas input.clip canvas-id new-output.png [--font path.ttf]... [--hide-paper] [--source-only] [--omit-drafts] [--omit-text] [--working-mib N] [--comp ID] [--show ID] [--hide ID] [--embed-icc [--rgb-profile working-rgb.icc]]";
+    const USAGE: &str = "usage: export_canvas input.clip canvas-id new-output.png [--font path.ttf]... [--hide-paper] [--source-only] [--compact] [--omit-drafts] [--omit-text] [--working-mib N] [--comp ID] [--show ID] [--hide ID] [--embed-icc [--rgb-profile working-rgb.icc]]";
     if args.len() < 3 {
         return Err(USAGE.into());
     }
     let (mut hide_paper, mut embed_icc) = (false, false);
+    let mut compact = false;
     let mut fonts = clipfile::FontDatabase::new();
     let mut rgb_profile = None;
     let mut state = clipfile::RenderState {
@@ -35,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or(USAGE)?,
                 );
             }
+            Some("--compact") => compact = true,
             Some("--omit-text") => state.omit_text = true,
             Some("--omit-drafts") => state.omit_drafts = true,
             Some("--source-only") => state.allow_caches = false,
@@ -127,15 +132,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .open(&args[2])?;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut output = BufWriter::new(output);
-        let mut encoder = PngEncoder::new(&mut output);
+        // Reduce channel count only for opaque neutrals without an RGB
+        // profile. The decoded RGBA values must be identical for every pixel.
+        let rgba = rendered.image.pixels();
+        let gray;
+        let (pixels, format) = if compact
+            && profile.is_none()
+            && rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&[r, g, b, a]| r == g && g == b && a == 255)
+        {
+            gray = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect::<Vec<_>>();
+            (gray.as_slice(), ExtendedColorType::L8)
+        } else {
+            (rgba, ExtendedColorType::Rgba8)
+        };
+        let mut encoder = if compact {
+            PngEncoder::new_with_quality(
+                &mut output,
+                CompressionType::Default,
+                FilterType::NoFilter,
+            )
+        } else {
+            PngEncoder::new(&mut output)
+        };
         if let Some(profile) = profile {
             encoder.set_icc_profile(profile)?;
         }
         encoder.write_image(
-            rendered.image.pixels(),
+            pixels,
             rendered.image.width(),
             rendered.image.height(),
-            ExtendedColorType::Rgba8,
+            format,
         )?;
         output.flush()?;
         Ok(())

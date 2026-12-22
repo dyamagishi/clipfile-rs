@@ -70,7 +70,7 @@ fn expand(
     for pixel in output.as_chunks_mut::<4>().0 {
         pixel[..3].copy_from_slice(&color);
     }
-    // The legacy trailer omits both selectors. Its border has a solid
+    // The legacy trailer omits opacity reflection. Its border has a solid
     // interior even at low source alpha and interpolates only the rim.
     let reflect = effect.opacity_reflection_raw().is_some_and(|v| v != 0);
     let smooth = effect.antialias_raw() != Some(0);

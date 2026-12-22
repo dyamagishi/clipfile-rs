@@ -75,17 +75,30 @@ impl Database {
             });
         }
         let mut words = [0; 6];
+        let mut absent_sub = 0;
         for (index, column) in columns.iter().enumerate() {
             let raw: Option<i64> = self.connection().query_row(
                 &format!("SELECT {column} FROM Layer WHERE MainId = ?1"),
                 [layer_id],
                 |row| row.get(0),
             )?;
+            // Legacy layers can omit the whole secondary color. The
+            // unconfigured endpoint of the layer-color ramp is white.
+            if index >= 3 && raw.is_none() {
+                absent_sub += 1;
+                words[index] = u32::MAX;
+                continue;
+            }
             words[index] = raw
                 .and_then(|word| u32::try_from(word).ok())
                 .ok_or_else(|| Error::InvalidDocument {
                     reason: "enabled layer color has an invalid RGB word".to_owned(),
                 })?;
+        }
+        if matches!(absent_sub, 1 | 2) {
+            return Err(Error::InvalidDocument {
+                reason: "incomplete layer sub-color".to_owned(),
+            });
         }
         Ok(Some(LayerColorEffect {
             enabled_raw,
@@ -174,14 +187,24 @@ mod tests {
              INSERT INTO Layer VALUES (4, 1, 1, NULL, 0, 0, 0, 0, 0);
              INSERT INTO Layer VALUES (5, 1, 0, NULL, NULL, NULL, NULL, NULL, NULL);
              INSERT INTO Layer VALUES (6, 1584, 1, 0, 0, 0, NULL, NULL, NULL);
-             INSERT INTO Layer VALUES (7, 1, 2, 0, 0, 0, 0, 0, 0);",
+             INSERT INTO Layer VALUES (7, 1, 2, 0, 0, 0, 0, 0, 0);
+             INSERT INTO Layer VALUES (8, 1, 1, 0, 1, 2, NULL, NULL, NULL);
+             INSERT INTO Layer VALUES (9, 1, 1, 0, 1, 2, NULL, 1, NULL);",
             )
             .unwrap();
         let database = Database::from_connection(connection).unwrap();
         let color = database.layer_color_effect(1).unwrap().unwrap();
         assert_eq!(color.main_rgb_raw(), [0, 1, u32::MAX]);
         assert_eq!(color.sub_rgb_raw(), [u32::MAX, 1, 0]);
-        for id in 2..=4 {
+        assert_eq!(
+            database
+                .layer_color_effect(8)
+                .unwrap()
+                .unwrap()
+                .sub_rgb_raw(),
+            [u32::MAX; 3]
+        );
+        for id in [2, 3, 4, 9] {
             assert!(matches!(
                 database.layer_color_effect(id),
                 Err(Error::InvalidDocument { .. })
@@ -254,6 +277,8 @@ pub struct LayerToneEffect {
     angle: u32,
     noise_size: u32,
     noise_coefficient: u32,
+    #[cfg(feature = "render")]
+    pub(crate) linear_noise: bool,
     position: [f64; 2],
 }
 
@@ -531,6 +556,10 @@ impl LayerEffects {
         if self.version != 2
             || self.sections.len() != 8
             || (self.trailing.as_ref() != [1_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()
+                && !((self.raster_trailer() || self.legacy_print_trailer())
+                    && [0, 1, 2, 7]
+                        .iter()
+                        .all(|&i| self.sections[i].parameters.get(..4) == Some(&[0; 4])))
                 && self.calibrated_texture().is_none()
                 && self.calibrated_fill_tone().is_none()
                 && self.calibrated_tone().is_none()
@@ -590,7 +619,13 @@ impl LayerEffects {
             return None;
         }
         let trailer_word = |start: usize| {
-            if self.trailing.len() != 20 {
+            if self.trailing.len() != 20
+                && !(start == 4
+                    && matches!(
+                        self.trailing.as_ref(),
+                        [0, 0, 0, 1, 0, 0, 0, 0 | 1, 0, 0, 0, 200]
+                    ))
+            {
                 return None;
             }
             self.trailing
@@ -622,6 +657,8 @@ impl LayerEffects {
             return None;
         }
         Some(LayerToneEffect {
+            #[cfg(feature = "render")]
+            linear_noise: false,
             resolution: f64::from_be_bytes(p[4..12].try_into().unwrap()),
             frequency: f64::from_be_bytes(p[24..32].try_into().unwrap()),
             color_source: u32::from_be_bytes(p[16..20].try_into().unwrap()),
@@ -856,6 +893,7 @@ impl LayerEffects {
     ) -> Option<LayerLineEffect> {
         let line = self.line_controls(monochrome)?;
         if self.trailing.as_ref() != [1_u32, 1, 200, 1, 1].map(u32::to_be_bytes).concat()
+            && !(!monochrome && !allow_tone && self.legacy_print_trailer() && self.edge().is_none())
             // EX 5.1.4 writes a zero leading word for standalone raster lines,
             // including edited controls. The combination rules below still
             // require measured settings for other active effects.
@@ -1035,7 +1073,88 @@ impl LayerEffects {
     }
 
     #[cfg(feature = "render")]
+    // Converted print screens store a signed pixel origin in the legacy
+    // integer fields. The later double-precision origin is empty.
+    pub(crate) fn legacy_print_trailer(&self) -> bool {
+        self.version == 2
+            && matches!(self.trailing.len(), 12)
+            && [0u32, 1]
+                .into_iter()
+                .any(|v| self.trailing.as_ref() == [v, 1, 200].map(u32::to_be_bytes).concat())
+            && self.sections.len() == 8
+            && self.sections[6].parameters.len() == 36
+            && self.sections[6].parameters.get(..4) == Some(&[0; 4])
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn print_tone(&self) -> Option<LayerToneEffect> {
+        self.print_screen_parameters(false)
+    }
+
+    #[cfg(feature = "render")]
+    fn print_screen_parameters(&self, with_edge: bool) -> Option<LayerToneEffect> {
+        let mut tone = self.tone()?;
+        if self.version != 2
+            || self.sections.len() != 8
+            || !(self.raster_trailer()
+                || self.legacy_print_trailer()
+                || self.trailing.as_ref() == [0_u32, 1, 100, 1, 1].map(u32::to_be_bytes).concat())
+            || !matches!(tone.resolution, 600. | 720.)
+            || !(matches!(tone.shape, 1 | 7)
+                || matches!(tone.shape, 4 | 5) && tone.color_source == 2
+                || tone.shape == 4
+                    && tone.color_source == 1
+                    && tone.angle % 90 == 45
+                    && (tone.screen_pitch() >= 21. || tone.screen_pitch() <= 10.))
+            || tone.angle >= 360
+            || (tone.angle % 90 != 45
+                && tone.screen_pitch()
+                    > if tone.angle.is_multiple_of(90) {
+                        14.
+                    } else {
+                        10.
+                    }
+                && tone.color_source != 2
+                && tone.shape != 7)
+            || !(5.0..=85.).contains(&tone.frequency)
+            || tone.screen_pitch() > 120.
+            || tone.color_source > 2
+            || tone.specified_density > 100
+            || !(10..=1000).contains(&tone.noise_size)
+            || (tone.noise_coefficient != 0 && (tone.shape != 7 || tone.noise_coefficient > 1000))
+            || tone
+                .position
+                .iter()
+                .any(|v| v.fract() != 0. || v.abs() > 32768.)
+            || !matches!(self.tone_opacity_reflection_raw(), Some(0 | 1))
+            || self.tone_posterization_enabled_raw() != Some(0)
+            || (!with_edge && self.sections[0].parameters.get(..4) != Some(&[0; 4]))
+            || [2, 7]
+                .iter()
+                .any(|&i| self.sections[i].parameters.get(..4) != Some(&[0; 4]))
+        {
+            return None;
+        }
+        let p = &self.sections[1].parameters;
+        if p.get(32..40)? != [0, 0, 0, 1, 0, 0, 0, 0] {
+            return None;
+        }
+        for (value, i) in tone.position.iter_mut().zip([52, 56]) {
+            *value += f64::from(i32::from_be_bytes(p[i..i + 4].try_into().unwrap()));
+            if *value < i32::MIN as f64 || *value > i32::MAX as f64 {
+                return None;
+            }
+        }
+        tone.linear_noise = tone.shape == 7
+            && self.trailing.as_ref() == [0_u32, 1, 100, 1, 1].map(u32::to_be_bytes).concat();
+        Some(tone)
+    }
+
+    #[cfg(feature = "render")]
     pub(crate) fn calibrated_tone(&self) -> Option<LayerToneEffect> {
+        if let Some(t) = self.print_tone() {
+            return (t.color_source != 2).then_some(t);
+        }
         self.calibrated_tone_with_line(false)
             .or_else(|| self.calibrated_edge_tone().map(|(_, tone)| tone))
             .or_else(|| self.calibrated_standard_tone().map(|(_, tone)| tone))
@@ -1047,6 +1166,9 @@ impl LayerEffects {
 
     #[cfg(feature = "render")]
     pub(crate) fn calibrated_fill_tone(&self) -> Option<LayerToneEffect> {
+        if let Some(t) = self.print_tone() {
+            return (t.color_source == 2).then_some(t);
+        }
         let tone = self.calibrated_tone_parameters(false, true, false)?;
         (tone.color_source == 2
             && tone.specified_density <= 100
@@ -1348,6 +1470,17 @@ impl LayerEffects {
 
     #[cfg(feature = "render")]
     pub(crate) fn calibrated_edge_tone(&self) -> Option<(LayerEdgeEffect, LayerToneEffect)> {
+        if self.legacy_print_trailer() {
+            let edge = self.edge()?;
+            let tone = self.print_screen_parameters(true)?;
+            return (edge.width().fract() == 0.
+                && (1.0..=32.).contains(&edge.width())
+                && tone.shape == 1
+                && tone.color_source == 0
+                && tone.angle == 45
+                && self.tone_opacity_reflection_raw() == Some(1))
+            .then_some((edge, tone));
+        }
         let edge = self.calibrated_edge_parameters(true)?;
         let tone = self.calibrated_tone_parameters(false, false, true)?;
         if edge.width().fract() == 0.0
@@ -1378,11 +1511,13 @@ impl LayerEffects {
 
     #[cfg(feature = "render")]
     pub(crate) fn legacy_simple_edge(&self) -> Option<LayerEdgeEffect> {
-        const LEGACY_TRAILER: [u8; 12] = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 200];
         let edge = self.edge()?;
         if self.version != 2
             || self.sections.len() != 8
-            || self.trailing.as_ref() != LEGACY_TRAILER
+            || !matches!(
+                self.trailing.as_ref(),
+                [0, 0, 0, 1, 0, 0, 0, 0 | 1, 0, 0, 0, 200]
+            )
             || self.sections[3].parameters.as_ref() != 1_u32.to_be_bytes()
             || !(0.1..=40.0).contains(&edge.width())
         {
@@ -1399,7 +1534,7 @@ impl LayerEffects {
         let edge = self.edge()?;
         // The tone path additionally restricts widths to measured rings.
         let max_width = if !allow_tone && edge.opacity_reflection_raw() == Some(0) {
-            40.0
+            50.0
         } else {
             32.0
         };
@@ -1436,7 +1571,9 @@ impl LayerEffects {
                 || edge.width < 1.0
                 || aa > 1
                 || self.sections[7].parameters.get(..4)? != [0; 4]
-                || self.trailing.as_ref() != [1_u32, aa, 200, 0, 1].map(u32::to_be_bytes).concat()
+                || ![0_u32, 1].iter().any(|&legacy| {
+                    self.trailing.as_ref() == [legacy, aa, 200, 0, 1].map(u32::to_be_bytes).concat()
+                })
             {
                 return None;
             }
