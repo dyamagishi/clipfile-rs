@@ -2011,7 +2011,8 @@ impl<R: Read + Seek> ClipFile<R> {
                 }
                 (image, size, None)
             };
-            if image.format() == PixelFormat::GrayAlpha8 && matches!(layer.kind().raw(), 1 | 3) {
+            if image.format() == PixelFormat::GrayAlpha8 && matches!(layer.kind().raw(), 0 | 1 | 3)
+            {
                 image = expand_gray_alpha(image)?;
             }
             if image.format() == PixelFormat::Gray8

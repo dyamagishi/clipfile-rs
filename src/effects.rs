@@ -606,6 +606,15 @@ impl LayerEffects {
         &self.trailing
     }
 
+    // Older records can omit just the final tone selector, preserving
+    // the boundary opacity selector immediately after the threshold.
+    fn short_edge_trailer(&self) -> bool {
+        matches!(
+            self.trailing.as_ref(),
+            [0, 0, 0, 1, 0, 0, 0, 0 | 1, 0, 0, 0, 200, 0, 0, 0, 0]
+        )
+    }
+
     /// Enabled edge parameters, when the version and first record are recognized.
     /// Other effects and rendering compatibility must be checked separately.
     #[must_use]
@@ -620,6 +629,7 @@ impl LayerEffects {
         }
         let trailer_word = |start: usize| {
             if self.trailing.len() != 20
+                && !self.short_edge_trailer()
                 && !(start == 4
                     && matches!(
                         self.trailing.as_ref(),
@@ -1514,10 +1524,11 @@ impl LayerEffects {
         let edge = self.edge()?;
         if self.version != 2
             || self.sections.len() != 8
-            || !matches!(
-                self.trailing.as_ref(),
-                [0, 0, 0, 1, 0, 0, 0, 0 | 1, 0, 0, 0, 200]
-            )
+            || !self.short_edge_trailer()
+                && !matches!(
+                    self.trailing.as_ref(),
+                    [0, 0, 0, 1, 0, 0, 0, 0 | 1, 0, 0, 0, 200]
+                )
             || self.sections[3].parameters.as_ref() != 1_u32.to_be_bytes()
             || !(0.1..=40.0).contains(&edge.width())
         {
@@ -2048,6 +2059,41 @@ mod payload_tests {
         let length = raw.len() as u32;
         raw[..4].copy_from_slice(&length.to_be_bytes());
         raw
+    }
+
+    #[test]
+    #[cfg(feature = "render")]
+    fn short_boundary_trailer_requires_an_uncombined_edge() {
+        let mut effects = parse_effects(edge_payload()).unwrap();
+        let mut sections = effects.sections.to_vec();
+        for name in [
+            "EffectTone",
+            "EffectTextureMap",
+            "EffectApplyOpacity",
+            "EffectToneAreaColor",
+            "EffectTonePosterize",
+            "EffectWaterEdge",
+            "EffectLine",
+        ] {
+            sections.push(LayerEffectSection {
+                name: name.to_owned(),
+                parameters: u32::from(name == "EffectApplyOpacity")
+                    .to_be_bytes()
+                    .to_vec()
+                    .into(),
+            });
+        }
+        effects.sections = sections;
+        effects.trailing = [1_u32, 1, 200, 0].map(u32::to_be_bytes).concat().into();
+        assert_eq!(effects.active(), Some(true));
+        let edge = effects.calibrated_edge().unwrap();
+        assert_eq!(edge.opacity_reflection_raw(), Some(0));
+        assert_eq!(edge.antialias_raw(), Some(1));
+        effects.sections[1].parameters[3] = 1;
+        assert!(effects.legacy_simple_edge().is_none());
+        effects.sections[1].parameters[3] = 0;
+        effects.trailing[15] = 2;
+        assert!(effects.active().is_none());
     }
 
     #[test]

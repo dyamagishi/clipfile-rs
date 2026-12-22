@@ -32,7 +32,7 @@ pub(super) fn is_tail(stroke: VectorStroke<'_>) -> bool {
                 style.frame_paint_flags()
             ),
             (Some(0x1118), 3, Some(0x111))
-                | (Some(0x1188), 4 | 5, Some(0x111))
+                | (Some(0x1188), 4..=32, Some(0x111))
                 | (Some(0x188), 4, Some(0x11 | 0x13))
         )
 }
@@ -42,15 +42,16 @@ pub(super) fn is_tail(stroke: VectorStroke<'_>) -> bool {
 fn tail_tip(tail: VectorStroke<'_>) -> Option<usize> {
     match tail.point_count() {
         3 => Some(1),
-        4 => match (
-            tail.point(1)?.flags()?.is_corner(),
-            tail.point(2)?.flags()?.is_corner(),
-        ) {
-            (true, false) => Some(1),
-            (false, true) => Some(2),
-            _ => None,
-        },
         5 => Some(2),
+        count @ 4..=32 => {
+            let mut tip = None;
+            for i in 1..count as usize - 1 {
+                if tail.point(i)?.flags()?.is_corner() && tip.replace(i).is_some() {
+                    return None;
+                }
+            }
+            tip
+        }
         _ => None,
     }
 }

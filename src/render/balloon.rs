@@ -278,10 +278,18 @@ pub(super) fn curved_tail(knots: &[Point], tip: usize) -> Vec<Point> {
             result.push(flank[1]);
             continue;
         }
-        let (a, m, b) = (flank[0], flank[1], flank[2]);
-        let tangent = b - a;
-        let t = Point::from_xy(tangent.x / 6., tangent.y / 6.);
-        for (start, c, d, end) in [(a, a, m - t, m), (m, m + t, b, b)] {
+        // Use the centered tangent at every interior knot, including
+        // asymmetric tails with more than one shoulder on a flank.
+        let tangent = |i: usize| {
+            if i == 0 || i + 1 == flank.len() {
+                return Point::default();
+            }
+            let delta = flank[i + 1] - flank[i - 1];
+            Point::from_xy(delta.x / 6., delta.y / 6.)
+        };
+        for (i, pair) in flank.windows(2).enumerate() {
+            let (start, end) = (pair[0], pair[1]);
+            let (c, d) = (start + tangent(i), end - tangent(i + 1));
             let mut path = PathBuilder::new();
             path.move_to(start.x, start.y);
             path.cubic_to(c.x, c.y, d.x, d.y, end.x, end.y);
@@ -1371,6 +1379,28 @@ mod tests {
         reverse.reverse();
         let curve = curved_tail(&reverse, 2);
         assert_eq!(&curve[curve.len() - 2..], &reverse[2..]);
+    }
+
+    #[test]
+    fn curved_tail_preserves_extra_knots_on_either_flank() {
+        let mut knots = [
+            (0., 0.),
+            (6., 2.),
+            (20., 10.),
+            (12., 8.),
+            (4., 7.),
+            (0., 4.),
+        ]
+        .map(|(x, y)| Point::from_xy(x, y));
+        for tip in [2, 3] {
+            let path = curved_tail(&knots, tip);
+            let mut points = path.iter();
+            for knot in knots {
+                assert!(points.any(|p| *p == knot));
+            }
+            assert_eq!(path.last(), knots.last());
+            knots.reverse();
+        }
     }
 
     #[test]
