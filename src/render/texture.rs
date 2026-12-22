@@ -286,16 +286,36 @@ impl Placement {
                 (fixed_taps(u, w, true), fixed_taps(v, h, true), reduction)
             }
         };
+        // Only genuinely oblique sampling rounds opaque color.
+        let round = matches!(self, Self::Oblique { inverse, .. } if inverse[0][0] != 0. && inverse[0][1] != 0.);
+        if step == 1 {
+            let [(x0, u), (x1, v)] = xs;
+            let [(y0, a), (y1, b)] = ys;
+            let samples = [
+                (pixel(image, x0, y0), u * a),
+                (pixel(image, x1, y0), v * a),
+                (pixel(image, x0, y1), u * b),
+                (pixel(image, x1, y1), v * b),
+            ];
+            if (u + v) == 256 && (a + b) == 256 && samples.iter().all(|(p, _)| p[3] == 255) {
+                // Full coverage cancels the common alpha factor. The remaining
+                // weights sum to 2^16, including at clamped image boundaries.
+                let mut out = [255; 4];
+                for c in 0..3 {
+                    let sum: u32 = samples.iter().map(|(p, w)| u32::from(p[c]) * w).sum();
+                    out[c] = ((sum + if round { 32768 } else { 0 }) >> 16) as u8;
+                }
+                return out;
+            }
+            return weighted(samples.into_iter(), 65536, round);
+        }
         weighted(
             ys.into_iter().flat_map(|(sy, wy)| {
                 xs.into_iter()
                     .map(move |(sx, wx)| (reduced_pixel(image, sx, sy, step), wx * wy))
             }),
             65536,
-            // Fractional corners and reductions may take the general
-            // inverse path even when the axes are aligned or swapped.
-            // Only genuinely oblique sampling rounds the color.
-            matches!(self, Self::Oblique { inverse, .. } if inverse[0][0] != 0. && inverse[0][1] != 0.),
+            round,
         )
     }
 }

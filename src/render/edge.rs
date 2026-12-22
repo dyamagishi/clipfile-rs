@@ -67,117 +67,26 @@ fn expand(
     let color = effect
         .rgb_raw()
         .map(|word| (f64::from(word) * 255.0 / f64::from(u32::MAX)).round() as u8);
-    for pixel in output.as_chunks_mut::<4>().0 {
-        pixel[..3].copy_from_slice(&color);
-    }
-    // The legacy trailer omits opacity reflection. Its border has a solid
-    // interior even at low source alpha and interpolates only the rim.
     let reflect = effect.opacity_reflection_raw().is_some_and(|v| v != 0);
     let smooth = effect.antialias_raw() != Some(0);
-    // Without opacity reflection CSP uses 256 coverage bins with the
-    // upper endpoint included: half coverage maps to 127, full to 255.
-    let bin = |v: f64| ((v.clamp(0., 1.) * 256.).ceil() as u32).saturating_sub(1);
-    let mut kernel = Vec::new();
-    let mut solid = Vec::new();
-    let extent = (effect.width() + 1.5).ceil() as i64;
     let padding = i64::from(halo);
-    for dy in -extent..=extent {
-        let mut radius = None;
-        for dx in -extent..=extent {
-            let distance = (dx as f64).hypot(dy as f64);
-            let span = effect.width() + 1.5 - distance;
-            let coverage = if reflect {
-                (span.clamp(0., 1.) * 255.) as u32
-            } else {
-                bin(span)
-            };
-            if coverage != 0 {
-                let inner = if reflect {
-                    0
-                } else {
-                    bin((span - 1.).clamp(0., 1.) * (effect.width() - 0.5).min(1.))
-                };
-                if inner == 255 {
-                    radius = Some(dx);
-                } else {
-                    kernel.push((dx, dy, inner, coverage));
-                }
-            }
-        }
-        if let Some(r) = radius {
-            solid.push((dy, r));
-        }
-    }
-    // All nonzero pixels contribute an identical fully opaque disk when
-    // reflection is off. Merge adjacent disks into one span per row.
-    let source_pixels = image.pixels().as_chunks::<4>().0;
-    if !solid.is_empty() {
-        for (y, row) in source_pixels
-            .chunks_exact(image.width() as usize)
-            .enumerate()
-        {
-            let mut x = 0;
-            while x < row.len() {
-                if row[x][3] == 0 {
-                    x += 1;
-                    continue;
-                }
-                let start = x;
-                while x < row.len() && row[x][3] != 0 {
-                    x += 1;
-                }
-                for &(dy, r) in &solid {
-                    let ty = y as i64 + padding + dy;
-                    if !(0..i64::from(height)).contains(&ty) {
-                        continue;
-                    }
-                    let lo = (start as i64 + padding - r).max(0) as usize;
-                    let hi = (x as i64 + padding + r).min(i64::from(width)) as usize;
-                    let base = ty as usize * width as usize;
-                    for p in output[(base + lo) * 4..(base + hi) * 4]
-                        .as_chunks_mut::<4>()
-                        .0
-                    {
-                        p[3] = 255;
-                    }
-                }
-            }
-        }
-    }
-    for (index, source) in source_pixels.iter().enumerate() {
-        if source[3] == 0 {
-            continue;
-        }
-        let x = (index % image.width() as usize) as i64 + padding;
-        let y = (index / image.width() as usize) as i64 + padding;
-        for &(dx, dy, inner, coverage) in &kernel {
-            let (target_x, target_y) = (x + dx, y + dy);
-            if target_x < 0
-                || target_y < 0
-                || target_x >= i64::from(width)
-                || target_y >= i64::from(height)
-            {
-                continue;
-            }
-            let target = (target_y as usize * width as usize + target_x as usize) * 4 + 3;
-            if output[target] == 255 {
-                continue;
-            }
-            let alpha = if reflect {
-                ((u32::from(source[3]) * coverage + 127) / 255) as u8
-            } else {
-                // A nonzero source interpolates between the narrower and
-                // full underlays. Threshold only after interpolation.
-                let value = inner + u32::from(source[3]) * (coverage - inner) / 255;
-                if smooth {
-                    value as u8
-                } else {
-                    u8::from(value >= 128) * 255
-                }
-            };
-            output[target] = output[target].max(alpha);
-        }
-    }
+    let kernel = EdgeKernel::new(effect.width(), reflect, smooth);
+    let src = image.pixels().as_chunks::<4>().0;
+    super::render_bands(
+        output.as_chunks_mut::<4>().0,
+        width as usize,
+        |top, band| {
+            band.fill([color[0], color[1], color[2], 0]);
+            kernel.expand_band(
+                src,
+                image.width() as usize,
+                halo as usize,
+                top,
+                band,
+                width as usize,
+            );
+        },
+    );
     if kind == EdgeOutput::Underlay {
         return RasterImage::from_pixels(width, height, PixelFormat::Rgba8, output);
     }
@@ -233,6 +142,126 @@ fn expand(
         super::normal_over(&mut output[target..target + 4], top);
     }
     RasterImage::from_pixels(width, height, PixelFormat::Rgba8, output)
+}
+
+// A row of the circular kernel has nonincreasing coverage with distance
+// from its center. For equal-alpha runs only the nearest point contributes
+// to the maximum, including after quantization and thresholding.
+struct EdgeKernel {
+    rows: Vec<Vec<(u32, u32)>>,
+    reflect: bool,
+    smooth: bool,
+}
+
+impl EdgeKernel {
+    fn new(width: f64, reflect: bool, smooth: bool) -> Self {
+        // Without opacity reflection CSP uses 256 coverage bins, with the
+        // upper endpoint included (half coverage maps to 127).
+        let bin = |v: f64| ((v.clamp(0., 1.) * 256.).ceil() as u32).saturating_sub(1);
+        let extent = (width + 1.5).ceil() as usize;
+        let mut rows = Vec::new();
+        for dy in 0..=extent {
+            let mut row = Vec::new();
+            for dx in 0..=extent {
+                let span = width + 1.5 - (dx as f64).hypot(dy as f64);
+                let coverage = if reflect {
+                    (span.clamp(0., 1.) * 255.) as u32
+                } else {
+                    bin(span)
+                };
+                if coverage == 0 {
+                    break;
+                }
+                let inner = if reflect {
+                    0
+                } else {
+                    bin((span - 1.).clamp(0., 1.) * (width - 0.5).min(1.))
+                };
+                row.push((inner, coverage));
+            }
+            if row.is_empty() {
+                break;
+            }
+            rows.push(row);
+        }
+        Self {
+            rows,
+            reflect,
+            smooth,
+        }
+    }
+
+    fn alpha(&self, a: u8, (inner, coverage): (u32, u32)) -> u8 {
+        if self.reflect {
+            return ((u32::from(a) * coverage + 127) / 255) as u8;
+        }
+        let v = inner + u32::from(a) * (coverage - inner) / 255;
+        if self.smooth {
+            v as u8
+        } else {
+            u8::from(v >= 128) * 255
+        }
+    }
+
+    fn expand_band(
+        &self,
+        src: &[[u8; 4]],
+        stride: usize,
+        pad: usize,
+        top: usize,
+        band: &mut [[u8; 4]],
+        width: usize,
+    ) {
+        let radius = self.rows.len().saturating_sub(1);
+        let bottom = top + band.len() / width;
+        let start = top.saturating_sub(radius + pad);
+        let end = (bottom + radius)
+            .saturating_sub(pad)
+            .min(src.len() / stride);
+        for sy in start..end {
+            let row = &src[sy * stride..(sy + 1) * stride];
+            let y = sy + pad;
+            let mut x = 0;
+            while x < stride {
+                let a = row[x][3];
+                let left = x + pad;
+                x += 1;
+                if a == 0 {
+                    continue;
+                }
+                while x < stride && row[x][3] == a {
+                    x += 1;
+                }
+                let right = x + pad;
+                for ty in y.saturating_sub(radius).max(top)..(y + radius + 1).min(bottom) {
+                    let weights = &self.rows[ty.abs_diff(y)];
+                    let base = (ty - top) * width;
+                    let dst = &mut band[base..base + width];
+                    let center = self.alpha(a, weights[0]);
+                    if center == 0 {
+                        continue;
+                    }
+                    for p in &mut dst[left..right] {
+                        p[3] = p[3].max(center);
+                    }
+                    for (i, &weight) in weights[1..].iter().enumerate() {
+                        let alpha = self.alpha(a, weight);
+                        if alpha == 0 {
+                            break;
+                        }
+                        if i < left {
+                            let p = &mut dst[left - i - 1];
+                            p[3] = p[3].max(alpha);
+                        }
+                        if right + i < width {
+                            let p = &mut dst[right + i];
+                            p[3] = p[3].max(alpha);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // An opaque run keeps a full underlay on its outermost sample.
@@ -516,6 +545,46 @@ pub(super) fn expand_tone_envelope(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn row_spans_match_individual_disks_across_band_boundaries() {
+        let samples = [
+            0, 1, 1, 1, 0, 125, 255, 255, 255, 255, 14, 14, 0, 3, 3, 3, 3, 0,
+        ];
+        let src: Vec<_> = samples.into_iter().map(|a| [0, 0, 0, a]).collect();
+        for radius in [0.5, 1.25, 3., 8.] {
+            for (reflect, smooth) in [(true, true), (false, true), (false, false)] {
+                let kernel = super::EdgeKernel::new(radius, reflect, smooth);
+                for pad in [0, 4] {
+                    let w = 9 + pad * 2;
+                    let mut actual = vec![[0; 4]; w * (2 + pad * 2)];
+                    for (top, band) in actual.chunks_mut(w).enumerate() {
+                        kernel.expand_band(&src, 9, pad, top, band, w);
+                    }
+                    for (i, p) in actual.iter().enumerate() {
+                        let expected = src
+                            .iter()
+                            .enumerate()
+                            .map(|(j, s)| {
+                                if s[3] == 0 {
+                                    return 0;
+                                }
+                                let dx = (i % w).abs_diff(j % 9 + pad);
+                                let dy = (i / w).abs_diff(j / 9 + pad);
+                                kernel
+                                    .rows
+                                    .get(dy)
+                                    .and_then(|r| r.get(dx))
+                                    .map_or(0, |&k| kernel.alpha(s[3], k))
+                            })
+                            .max()
+                            .unwrap();
+                        assert_eq!(p[3], expected);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn clipped_line_distinguishes_cache_edges_fades_and_breaks() {
         let mut src = [[0, 0, 0, 255]; 9 * 9];

@@ -1333,6 +1333,21 @@ impl<R: Read + Seek> ClipFile<R> {
                         "clipping base blend mode is not calibrated",
                     );
                 }
+                if working.selected_state
+                    && base_tone.is_none()
+                    && self.try_tiled_stack(
+                        database,
+                        document,
+                        &children[index..end],
+                        target,
+                        dimensions,
+                        working,
+                        count,
+                    )?
+                {
+                    index = end;
+                    continue;
+                }
                 let mut group = working.canvas(dimensions.0, dimensions.1)?;
                 self.render_node(
                     database,
@@ -1393,6 +1408,120 @@ impl<R: Read + Seek> ClipFile<R> {
             index = end;
         }
         Ok(())
+    }
+
+    // A clipped raster can change color only where the base has alpha.
+    // Keep those tiles in isolation until every layer has decoded successfully.
+    // Effects, masks and shifted grids still use the full group renderer.
+    #[allow(clippy::too_many_arguments)]
+    fn try_tiled_stack(
+        &mut self,
+        database: &Database,
+        document: &Document,
+        ids: &[i64],
+        target: &mut [u8],
+        dimensions: (u32, u32),
+        working: &mut WorkingSet,
+        count: &mut u64,
+    ) -> Result<bool> {
+        let mut layers = Vec::new();
+        for &id in ids {
+            let Some(layer) = document.layer(id) else {
+                return Ok(false);
+            };
+            if !layer.is_visible() {
+                continue;
+            }
+            if layer.kind().raw() != 1
+                || layer.is_folder()
+                || layer.visibility_flags() & 2 != 0
+                || !calibrated_mode(layer.blend_mode().raw())
+                || database.layer_effects(id, self.limits())?.is_some()
+                || database.layer_color_effect(id)?.is_some()
+                || expression::read(database, layer)?.is_some()
+                || raster_offset(database, id)? != (0, 0)
+            {
+                return Ok(false);
+            }
+            validate_layer(database, document, layer, self.limits())?;
+            let Some(source) = database.layer_raster_source(id)? else {
+                return Ok(false);
+            };
+            layers.push((source, layer.blend_mode().raw(), layer.opacity() as u32));
+        }
+        if layers.len() < 2 || layers[0].0.attributes().default_fill() != 0 {
+            return Ok(false);
+        }
+        let (width, height) = (dimensions.0 as usize, dimensions.1 as usize);
+        // Reserve at most the same number of pixels as the ordinary stack,
+        // even when all tiles are populated. Edge tiles exclude grid padding.
+        let budget = target.len() as u64;
+        working.charge(budget)?;
+        let columns = width.div_ceil(256);
+        let tiles: Vec<_> = (0..columns * height.div_ceil(256))
+            .map(|_| std::sync::Mutex::new(Vec::<[u8; 4]>::new()))
+            .collect();
+        for (index, (source, mode, opacity)) in layers.iter().enumerate() {
+            let attr = source.attributes();
+            let size = u64::from(attr.bitmap_width())
+                .checked_mul(u64::from(attr.bitmap_height()))
+                .and_then(|v| v.checked_mul(4))
+                .ok_or(Error::OffsetOverflow)?;
+            working.charge(size)?;
+            let visited = self.visit_alpha_tiles(database, source, &|tile| {
+                let x = (tile.index() % attr.block_grid_width()) as usize * 256;
+                let y = (tile.index() / attr.block_grid_width()) as usize * 256;
+                if x >= width || y >= height {
+                    return Ok(());
+                }
+                let mut storage = tiles[y / 256 * columns + x / 256].lock().unwrap();
+                let stride = (width - x).min(256);
+                let rows = (height - y).min(256);
+                if index == 0 {
+                    storage.resize(stride * rows, [0; 4]);
+                } else if storage.is_empty() {
+                    return Ok(());
+                }
+                let w = stride.min(attr.bitmap_width() as usize - x);
+                let h = rows.min(attr.bitmap_height() as usize - y);
+                for (sy, row) in storage.chunks_exact_mut(stride).take(h).enumerate() {
+                    alpha_tile_row(tile.bytes(), sy * 256, &mut row[..w], |dst, src, _| {
+                        if index == 0 {
+                            *dst = src;
+                        } else if dst[3] != 0 {
+                            blend_sample(*mode, dst, src, *opacity, 255, true);
+                        }
+                    });
+                }
+                Ok(())
+            })?;
+            working.release(size);
+            if !visited {
+                working.release(budget);
+                return Ok(false);
+            }
+        }
+        let (_, mode, opacity) = layers[0];
+        let tiles: Vec<_> = tiles.into_iter().map(|t| t.into_inner().unwrap()).collect();
+        render_rows(target.as_chunks_mut::<4>().0, width, |y, row| {
+            let start = y / 256 * columns;
+            for (out, tile) in row.chunks_mut(256).zip(&tiles[start..start + columns]) {
+                if tile.is_empty() {
+                    continue;
+                }
+                let pos = y % 256 * out.len();
+                for (dst, &pixel) in out.iter_mut().zip(&tile[pos..]) {
+                    if pixel[3] != 0 {
+                        let mut src = pixel;
+                        src[3] = scaled_alpha(src[3], opacity);
+                        blend_over(mode, dst, src);
+                    }
+                }
+            }
+        });
+        working.release(budget);
+        *count += layers.len() as u64;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1629,6 +1758,9 @@ impl<R: Read + Seek> ClipFile<R> {
                 })?;
             let tables = correction_tables(correction.correction())?;
             let gradient = correction_gradient_table(correction.correction())?;
+            let full_strength = scaled_alpha(255, opacity);
+            let soft_light = (mode == 15 && target.len() >= 4 * 1024 * 1024 && full_strength != 0)
+                .then(|| soft_light_table(full_strength));
             let error = std::sync::OnceLock::new();
             let correction = correction.correction();
             render_rows(
@@ -1662,10 +1794,24 @@ impl<R: Read + Seek> ClipFile<R> {
                                 }
                             }
                         };
-                        let mut strength = scaled_alpha(255, opacity);
-                        if let Some(mask) = &mask {
-                            let value = mask.value(x as i64, y as i64);
-                            strength = (u32::from(strength) * u32::from(value) / 255) as u8;
+                        let strength = mask.as_ref().map_or(full_strength, |m| {
+                            (u32::from(full_strength) * u32::from(m.value(x as i64, y as i64))
+                                / 255) as u8
+                        });
+                        if strength == 0 {
+                            continue;
+                        }
+                        if strength == full_strength
+                            && let Some(table) = &soft_light
+                        {
+                            for (d, s) in destination.iter_mut().zip(color) {
+                                *d = table[usize::from(*d)][usize::from(s)];
+                            }
+                            continue;
+                        }
+                        if mode == 0 && strength == 255 {
+                            destination[..3].copy_from_slice(&color);
+                            continue;
                         }
                         apply_blend(
                             mode,
@@ -1956,6 +2102,40 @@ impl<R: Read + Seek> ClipFile<R> {
                 };
                 let image = frame.prepare_tile(image, working)?;
                 let bytes = image.pixels().len() as u64;
+                // With no effects or expression conversion the sampled pixel
+                // can go straight to the destination without a second canvas.
+                if !print_material
+                    && layer.kind().raw() == 0
+                    && database.layer_effects(*id, self.limits())?.is_none()
+                    && database.layer_color_effect(*id)?.is_none()
+                    && material_threshold(database, *id)?.is_none()
+                    && expression::read(database, layer)?.is_none()
+                {
+                    render_rows(
+                        target.as_chunks_mut::<4>().0,
+                        dimensions.0 as usize,
+                        |y, row| {
+                            for (x, dst) in row.iter_mut().enumerate() {
+                                if alpha_lock && dst[3] == 0 {
+                                    continue;
+                                }
+                                let coverage =
+                                    mask.as_ref().map_or(255, |m| m.value(x as i64, y as i64));
+                                if coverage == 0 {
+                                    continue;
+                                }
+                                let sample =
+                                    frame.sample(&image, x as i64 - delta.0, y as i64 - delta.1);
+                                if sample[3] != 0 {
+                                    blend_sample(mode, dst, sample, opacity, coverage, alpha_lock);
+                                }
+                            }
+                        },
+                    );
+                    working.release(bytes + mask.as_ref().map_or(0, |m| m.charged));
+                    *count += 1;
+                    return Ok(());
+                }
                 let (origin, region) = if print_material && let Some(m) = mask.as_ref() {
                     m.region(dimensions)
                 } else {
@@ -6141,40 +6321,32 @@ fn render_rows(
     width: usize,
     render: impl Fn(usize, &mut [[u8; 4]]) + Sync,
 ) {
-    let workers = (pixels.len() / (512 * 1024)).min(8);
-    let workers = if workers > 1 {
-        workers.min(std::thread::available_parallelism().map_or(1, usize::from))
-    } else {
-        1
-    };
-    if workers <= 1 {
-        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
-            render(y, row);
-        }
-        return;
-    }
-    let rows = (128 * 1024 / width).max(1);
-    let bands = std::sync::Mutex::new(pixels.chunks_mut(rows * width).enumerate());
-    let work = || loop {
-        let Some((index, band)) = bands.lock().unwrap().next() else {
-            break;
-        };
+    render_bands(pixels, width, |first, band| {
         for (y, row) in band.chunks_exact_mut(width).enumerate() {
-            render(index * rows + y, row);
+            render(first + y, row);
         }
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            // The caller drains remaining work even if the OS refuses a thread.
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, work)
-                .is_err()
-            {
-                break;
-            }
-        }
-        work();
     });
+}
+
+fn render_bands(
+    pixels: &mut [[u8; 4]],
+    width: usize,
+    render: impl Fn(usize, &mut [[u8; 4]]) + Sync,
+) {
+    use rayon::prelude::*;
+    if pixels.len() >= 256 * 1024
+        && let Some(pool) = crate::raster::pixel_pool()
+    {
+        let rows = (64 * 1024 / width).max(1);
+        pool.install(|| {
+            pixels
+                .par_chunks_mut(rows * width)
+                .enumerate()
+                .for_each(|(index, band)| render(index * rows, band));
+        });
+    } else {
+        render(0, pixels);
+    }
 }
 
 fn raster_offset(database: &Database, id: i64) -> Result<(i64, i64)> {
@@ -6215,9 +6387,6 @@ fn place_alpha_tile(
     if right <= left || bottom <= top {
         return;
     }
-    // The validated 256-square layouts have distinct byte counts.
-    let packed = bytes.len() == 16384;
-    let (alpha, color) = bytes.split_at(if packed { 8192 } else { 65536 });
     let width = (right - left) as usize;
     let mut row = top;
     while row < bottom {
@@ -6227,36 +6396,51 @@ fn place_alpha_tile(
             let start = (row - y) as usize * 256 + (left - x) as usize;
             let out = (row as usize % 256) * dimensions.0 as usize + left as usize;
             let dst = &mut band[out..out + width];
-            if packed {
-                for (i, pixel) in dst.iter_mut().enumerate() {
-                    let pos = start + i;
-                    let bit = 0x80 >> (pos % 8);
-                    if alpha[pos / 8] & bit != 0 {
-                        let g = u8::from(color[pos / 8] & bit != 0) * 255;
-                        place(pixel, [g, g, g, 255], left + i as i64, row);
-                    }
-                }
-            } else if color.len() == 65536 {
-                for (i, (&a, pixel)) in alpha[start..start + width].iter().zip(dst).enumerate() {
-                    if a != 0 {
-                        let g = color[start + i];
-                        place(pixel, [g, g, g, a], left + i as i64, row);
-                    }
-                }
-            } else {
-                let values = &color.as_chunks::<4>().0[start..start + width];
-                for (i, ((&a, &[b, g, r, _]), pixel)) in alpha[start..start + width]
-                    .iter()
-                    .zip(values)
-                    .zip(dst)
-                    .enumerate()
-                {
-                    if a != 0 {
-                        place(pixel, [r, g, b, a], left + i as i64, row);
-                    }
-                }
-            }
+            alpha_tile_row(bytes, start, dst, |pixel, src, i| {
+                place(pixel, src, left + i as i64, row)
+            });
             row += 1;
+        }
+    }
+}
+
+fn alpha_tile_row(
+    bytes: &[u8],
+    start: usize,
+    dst: &mut [[u8; 4]],
+    place: impl Fn(&mut [u8; 4], [u8; 4], usize),
+) {
+    let width = dst.len();
+    // The validated 256-square layouts have distinct byte counts.
+    let packed = bytes.len() == 16384;
+    let (alpha, color) = bytes.split_at(if packed { 8192 } else { 65536 });
+    if packed {
+        for (i, pixel) in dst.iter_mut().enumerate() {
+            let pos = start + i;
+            let bit = 0x80 >> (pos % 8);
+            if alpha[pos / 8] & bit != 0 {
+                let g = u8::from(color[pos / 8] & bit != 0) * 255;
+                place(pixel, [g, g, g, 255], i);
+            }
+        }
+    } else if color.len() == 65536 {
+        for (i, (&a, pixel)) in alpha[start..start + width].iter().zip(dst).enumerate() {
+            if a != 0 {
+                let g = color[start + i];
+                place(pixel, [g, g, g, a], i);
+            }
+        }
+    } else {
+        let values = &color.as_chunks::<4>().0[start..start + width];
+        for (i, ((&a, &[b, g, r, _]), pixel)) in alpha[start..start + width]
+            .iter()
+            .zip(values)
+            .zip(dst)
+            .enumerate()
+        {
+            if a != 0 {
+                place(pixel, [r, g, b, a], i);
+            }
         }
     }
 }
@@ -6689,6 +6873,22 @@ fn pure_blend(mode: i64, base: [f64; 3], source: [f64; 3]) -> [f64; 3] {
         }
     }
     out
+}
+
+// Correction layers lock backdrop alpha. Soft light is separable, so a
+// single byte table covers all three channels at the layer's fixed strength.
+// Partially masked pixels still use the general interpolation stages.
+fn soft_light_table(strength: u8) -> Vec<[u8; 256]> {
+    (0..=255u8)
+        .map(|d| {
+            std::array::from_fn(|s| {
+                let mut dst = [d, d, d, 255];
+                let s = s as u8;
+                blend_over(15, &mut dst, [s, s, s, strength]);
+                dst[0]
+            })
+        })
+        .collect()
 }
 
 fn apply_blend(mode: i64, destination: &mut [u8], source: [u8; 4], alpha_lock: bool) {
@@ -7196,6 +7396,27 @@ mod tests {
         working.charge(1).unwrap();
         assert_eq!(working.spare.capacity(), 0);
         assert!(working.canvas(512, 512).is_err());
+    }
+
+    #[test]
+    fn soft_light_table_keeps_locked_backdrop_alpha() {
+        for strength in [1, 26, 127, 255] {
+            let table = soft_light_table(strength);
+            for d in 0..=255u8 {
+                for a in [1, 128, 255] {
+                    let mut dst = [d, 255 - d, 73, a];
+                    let src = [164, d, 255 - d, strength];
+                    let expected = [
+                        table[d as usize][164],
+                        table[255 - d as usize][d as usize],
+                        table[73][255 - d as usize],
+                        a,
+                    ];
+                    apply_blend(15, &mut dst, src, true);
+                    assert_eq!(dst, expected);
+                }
+            }
+        }
     }
 
     #[test]

@@ -3833,6 +3833,24 @@ fn tile_size(block: &Block, limit: u64) -> Result<u64> {
     Ok(expected)
 }
 
+// Share a bounded pool across layers and concurrent renders without
+// changing the application's global Rayon configuration. A failed worker
+// allocation leaves both decoding and compositing available serially.
+pub(crate) fn pixel_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism().ok()?.get().min(8);
+        if count < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 // Independent zlib streams share a bounded input window. Record only
 // tiles requiring the streaming fallback, in their original file order.
 fn decode_window(
@@ -3847,14 +3865,8 @@ fn decode_window(
         atomic::{AtomicUsize, Ordering},
     };
     let present = blocks.iter().filter(|b| b.payload().is_some()).count();
-    let threads = if present < 32 {
-        1
-    } else {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(8)
-            .min(present / 16)
-    };
+    let pool = if present >= 16 { pixel_pool() } else { None };
+    let threads = pool.map_or(1, |pool| pool.current_num_threads().min(present / 8));
 
     let error = std::sync::OnceLock::new();
     let next = AtomicUsize::new(0);
@@ -3902,20 +3914,15 @@ fn decode_window(
             }
         }
     };
-    if threads == 1 {
-        work();
-    } else {
-        std::thread::scope(|scope| {
+    if let Some(pool) = pool {
+        pool.scope(|scope| {
             for _ in 1..threads {
-                if std::thread::Builder::new()
-                    .spawn_scoped(scope, work)
-                    .is_err()
-                {
-                    break;
-                }
+                scope.spawn(|_| work());
             }
             work();
         });
+    } else {
+        work();
     }
     let mut retries = failed.into_inner().unwrap();
     retries.sort_unstable();

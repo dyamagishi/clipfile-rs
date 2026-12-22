@@ -631,6 +631,94 @@ fn half_opacity_preview_with_a_full_mask_preserves_each_stack() {
 }
 
 #[test]
+fn tiled_clipping_matches_isolation_on_sparse_and_partial_tiles() {
+    let (w, h) = (519, 263);
+    let mut builder = RasterDocumentBuilder::new(w, h, Limits::default()).unwrap();
+    let mut base = vec![0; w as usize * h as usize * 4];
+    for (x, y, a) in [(0, 0, 255), (255, 255, 1), (256, 255, 128), (518, 262, 159)] {
+        let p = (y * w as usize + x) * 4;
+        base[p..p + 4].copy_from_slice(&[32, 74, 193, a]);
+    }
+    for (name, pixels) in [
+        ("base", base),
+        ("first", [172, 92, 12, 113].repeat((w * h) as usize)),
+        ("second", [0, 101, 208, 222].repeat((w * h) as usize)),
+    ] {
+        builder
+            .add_layer(
+                RasterImage::from_pixels(w, h, PixelFormat::Rgba8, pixels).unwrap(),
+                RasterLayerOptions::new(name),
+            )
+            .unwrap();
+    }
+    let (mut clip, db) = setup_builder(builder);
+    db.connection().execute_batch("UPDATE Layer SET LayerClip=(LayerName!='base'),LayerOpacity=CASE WHEN LayerName='first' THEN 256 ELSE 128 END WHERE LayerType=1").unwrap();
+    let document = Document::load(&db, clip.limits()).unwrap();
+    let ids: Vec<_> = ["base", "first", "second"]
+        .into_iter()
+        .map(|name| {
+            db.connection()
+                .query_row(
+                    "SELECT MainId FROM Layer WHERE LayerName=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        })
+        .collect();
+    let mut work = WorkingSet {
+        selected_state: true,
+        limit: RenderOptions::default().max_working_bytes,
+        ..Default::default()
+    };
+    let mut count = 0;
+    let mut pixels = work.canvas(w, h).unwrap();
+    assert!(
+        clip.try_tiled_stack(
+            &db,
+            &document,
+            &ids,
+            &mut pixels,
+            (w, h),
+            &mut work,
+            &mut count
+        )
+        .unwrap()
+    );
+    assert_eq!(count, 3);
+    assert_eq!(work.current, pixels.len() as u64);
+    let expected = clip
+        .render_canvas_from_database(&db, 2, RenderOptions::default())
+        .unwrap();
+    assert!(pixels == expected.image.pixels());
+    assert_eq!(at(&expected.image, 518, 262)[3], 79);
+    assert_eq!(at(&expected.image, 3, 262), [255, 255, 255, 0]);
+
+    // Ineligible siblings must leave the backdrop untouched for the fallback.
+    db.connection()
+        .execute(
+            "UPDATE Layer SET LayerOffsetX=1 WHERE LayerName='second'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        !clip
+            .try_tiled_stack(
+                &db,
+                &document,
+                &ids,
+                &mut pixels,
+                (w, h),
+                &mut work,
+                &mut count
+            )
+            .unwrap()
+    );
+    assert_eq!(count, 3);
+    assert!(pixels == expected.image.pixels());
+}
+
+#[test]
 fn plain_clipping_pair_agrees_with_full_coverage_mask() {
     let input = inset_alpha_patch();
     let companion = RasterImage::from_pixels(
