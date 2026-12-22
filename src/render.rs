@@ -6919,6 +6919,25 @@ fn blend_over(mode: i64, destination: &mut [u8], source: [u8; 4]) {
         destination.copy_from_slice(&source);
         return;
     }
+    if da == 255 && matches!(mode, 8 | 10 | 12) {
+        // With an opaque backdrop the final interpolation selects the
+        // intermediate byte exactly. Screen rounds twice with odd
+        // denominators, first for color and then for coverage.
+        let alpha_q15 = (sa * 32768 + 127) / 255;
+        for channel in 0..3 {
+            let d = u32::from(destination[channel]);
+            let s = u32::from(source[channel]);
+            destination[channel] = match mode {
+                8 => d + (((255 - d) * s + 127) / 255 * sa + 127) / 255,
+                10 => {
+                    let weighted = (s * alpha_q15 + 16384) / 32768;
+                    (d * 255 / (255 - weighted).max(1)).min(255)
+                }
+                _ => (d + (s * sa + 127) / 255).min(255),
+            } as u8;
+        }
+        return;
+    }
     if da == 255 && matches!(mode, 14 | 16) {
         // On an opaque backdrop the second interpolation is the identity.
         // The first has odd denominator 255, so a half tie is impossible.
@@ -7009,7 +7028,7 @@ fn blend_over(mode: i64, destination: &mut [u8], source: [u8; 4]) {
     };
 }
 
-fn normal_over_alpha(sa: u32, da: u32) -> u32 {
+const fn normal_over_alpha(sa: u32, da: u32) -> u32 {
     // CSP quantizes the inverse source alpha to 0..32767 before truncating
     // the remaining backdrop alpha. A direct /255 product differs at exact
     // divisibility boundaries, and those one-byte errors accumulate in groups.
@@ -7023,6 +7042,26 @@ fn normal_over_alpha(sa: u32, da: u32) -> u32 {
     remaining + sa
 }
 
+// Pack the resulting alpha and Q15 color weight together so a normal
+// blend needs one lookup for the two input alphas. The two quantizations
+// must stay separate: at low alpha the weight can exceed 32768.
+static NORMAL_WEIGHTS: [[u32; 256]; 256] = {
+    let mut entries = [[0; 256]; 256];
+    let mut sa = 1;
+    while sa < 255 {
+        let q15 = (sa * 32768 + 127) / 255;
+        let mut da = 1;
+        while da <= 255 {
+            let alpha = normal_over_alpha(sa, da);
+            entries[sa as usize][da as usize] = (alpha << 16) | (q15 * 255 / alpha);
+            da += 1;
+        }
+        sa += 1;
+    }
+    entries
+};
+
+#[inline]
 fn normal_over(destination: &mut [u8], source: [u8; 4]) {
     let sa = u32::from(source[3]);
     let da = u32::from(destination[3]);
@@ -7033,18 +7072,16 @@ fn normal_over(destination: &mut [u8], source: [u8; 4]) {
         destination.copy_from_slice(&source);
         return;
     }
-    let alpha = normal_over_alpha(sa, da);
-    // Color quantizes source alpha first, then truncates the division by
-    // output alpha to a Q15 weight. Fusing these divisions loses ties,
-    // including the measured low-alpha wrap.
-    let source_alpha_q15 = (sa * 32768 + 127) / 255;
-    let weight = i64::from(source_alpha_q15 * 255 / alpha);
+    let entry = NORMAL_WEIGHTS[sa as usize][da as usize];
+    let weight = (entry & 65535) as i32;
+    // A signed shift rounds negative intermediates toward minus infinity,
+    // preserving the wrap when the color lies outside the byte range.
     for channel in 0..3 {
-        let d = i64::from(destination[channel]);
-        let s = i64::from(source[channel]);
-        destination[channel] = (d * 32768 + (s - d) * weight + 16384).div_euclid(32768) as u8;
+        let d = i32::from(destination[channel]);
+        let s = i32::from(source[channel]);
+        destination[channel] = (d + (((s - d) * weight + 16384) >> 15)) as u8;
     }
-    destination[3] = alpha as u8;
+    destination[3] = (entry >> 16) as u8;
 }
 
 #[cfg(test)]
@@ -7212,6 +7249,21 @@ mod tests {
         let mut destination = [72, 122, 12, 58];
         normal_over(&mut destination, [184, 193, 131, 14]);
         assert_eq!(destination, [95, 137, 36, 68]);
+    }
+
+    #[test]
+    fn normal_weights_match_two_stage_quantization_for_all_alpha_pairs() {
+        for sa in 1..255_u32 {
+            for da in 1..=255_u32 {
+                let a = normal_over_alpha(sa, da);
+                let weight = i64::from(((sa * 32768 + 127) / 255) * 255 / a);
+                let mut dst = [255, 0, 192, da as u8];
+                normal_over(&mut dst, [0, 255, 67, sa as u8]);
+                let mix =
+                    |d: i64, s: i64| (d * 32768 + (s - d) * weight + 16384).div_euclid(32768) as u8;
+                assert_eq!(dst, [mix(255, 0), mix(0, 255), mix(192, 67), a as u8]);
+            }
+        }
     }
 
     #[test]
@@ -7414,6 +7466,34 @@ mod tests {
                     ];
                     apply_blend(15, &mut dst, src, true);
                     assert_eq!(dst, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_screen_and_glow_match_intermediate_rounding() {
+        for d in 0..=255_u32 {
+            for s in 0..=255_u32 {
+                let base = f64::from(d) / 255.;
+                let color = pure_blend(8, [base; 3], [f64::from(s) / 255.; 3])[0];
+                for a in [1, 26, 59, 127, 128, 177, 214, 254, 255_u32] {
+                    let t = f64::from(a) / 255.;
+                    let screen = (((1. - t) * base + t * color) * 255.).round() as u32;
+                    let weight = (s * ((a * 32768 + 127) / 255) + 16384) / 32768;
+                    let dodge = if d == 0 {
+                        0
+                    } else if weight == 255 {
+                        255
+                    } else {
+                        (d * 255 / (255 - weight)).min(255)
+                    };
+                    let add = ((d * 255 + s * a + 127) / 255).min(255);
+                    for (mode, expected) in [(8, screen), (10, dodge), (12, add)] {
+                        let mut dst = [d as u8, 0, 255, 255];
+                        blend_over(mode, &mut dst, [s as u8, 0, 255, a as u8]);
+                        assert_eq!(dst, [expected as u8, 0, 255, 255]);
+                    }
                 }
             }
         }
