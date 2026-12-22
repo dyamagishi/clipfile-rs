@@ -61,8 +61,7 @@ impl LayerObjects {
     ) -> Result<RasterImage> {
         let (width, height) = dimensions;
         let size = IntSize::from_wh(width, height).ok_or(Error::OffsetOverflow)?;
-        let mut pixels = working.canvas(width, height)?;
-        pixels.fill(0);
+        let pixels = working.filled_canvas(width, height, true)?;
         let mut pixmap = Pixmap::from_vec(pixels, size).ok_or(Error::OffsetOverflow)?;
         let offset = (
             offset

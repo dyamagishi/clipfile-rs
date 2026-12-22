@@ -242,23 +242,27 @@ pub(super) fn apply_specified_fill(
     let (sine, cosine) = radians.sin_cos();
     let gradients = gradients();
     let width = image.width() as usize;
-    for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
-        let x = origin.0 as f64 + (index % width) as f64 - position[0];
-        let y = origin.1 as f64 + (index / width) as f64 - position[1];
-        let u = x.mul_add(cosine, y * sine);
-        let v = x.mul_add(-sine, y * cosine);
-        let sample = value(
-            (u * f64::from(parameters.x)) as f32,
-            (v * f64::from(parameters.y)) as f32,
-            parameters.octave,
-            gradients,
-        );
-        let black = effect.specified_density_percent_raw() == 100 || f64::from(sample) < threshold;
-        pixel.r = if black { 0 } else { 255 };
-        pixel.g = pixel.r;
-        pixel.b = pixel.r;
-        pixel.a = if black { 255 } else { 0 };
-    }
+    super::super::render_rows(image.rgba_samples_mut(), width, |dy, row| {
+        for (dx, pixel) in row.iter_mut().enumerate() {
+            let x = origin.0 as f64 + dx as f64 - position[0];
+            let y = origin.1 as f64 + dy as f64 - position[1];
+            let u = x.mul_add(cosine, y * sine);
+            let v = x.mul_add(-sine, y * cosine);
+            let sample = value(
+                (u * f64::from(parameters.x)) as f32,
+                (v * f64::from(parameters.y)) as f32,
+                parameters.octave,
+                gradients,
+            );
+            let black =
+                effect.specified_density_percent_raw() == 100 || f64::from(sample) < threshold;
+            *pixel = if black {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 0]
+            };
+        }
+    });
 }
 
 #[cfg(test)]

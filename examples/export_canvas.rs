@@ -112,6 +112,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let timing = std::env::var_os("CLIPFILE_TIMINGS").is_some();
+    let render_start = std::time::Instant::now();
     let rendered = if state.omit_text
         || state.omit_drafts
         || !state.allow_caches
@@ -126,6 +128,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fonts.load_system_fonts();
         clip.render_canvas_with_fonts(canvas_id, options, &fonts)?
     };
+    let render_time = render_start.elapsed();
+    let export_start = std::time::Instant::now();
     let output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -179,6 +183,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = std::fs::remove_file(&args[2]);
     }
     result?;
+    if timing {
+        eprintln!(
+            "render_us={} png_us={}",
+            render_time.as_micros(),
+            export_start.elapsed().as_micros()
+        );
+    }
     eprintln!(
         "experimental canvas reconstruction; input-specific CSP equivalence UNVERIFIED; see docs/compositing.md for the validated finite matrix; {:?}",
         rendered.report

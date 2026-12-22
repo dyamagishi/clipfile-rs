@@ -98,6 +98,7 @@ pub struct CanvasRender {
 
 #[derive(Default)]
 struct WorkingSet {
+    spare: Vec<u8>,
     source_only: bool,
     selected_state: bool,
     omit_text: bool,
@@ -280,6 +281,10 @@ impl WorkingSet {
                 limit: self.limit,
             });
         }
+        // Retain a single scratch buffer only within the existing high-water mark.
+        if self.spare.capacity() as u64 > self.peak.saturating_sub(value) {
+            self.spare = Vec::new();
+        }
         self.current = value;
         self.peak = self.peak.max(value);
         Ok(())
@@ -289,14 +294,36 @@ impl WorkingSet {
         self.current -= bytes;
     }
 
+    fn recycle(&mut self, pixels: Vec<u8>) {
+        self.release(pixels.len() as u64);
+        if pixels.len() >= 1024 * 1024 && pixels.capacity() == pixels.len() {
+            self.spare = pixels;
+        }
+    }
+
     fn canvas(&mut self, width: u32, height: u32) -> Result<Vec<u8>> {
+        self.filled_canvas(width, height, false)
+    }
+
+    fn filled_canvas(&mut self, width: u32, height: u32, black: bool) -> Result<Vec<u8>> {
         let size = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|value| value.checked_mul(4))
             .ok_or(Error::OffsetOverflow)?;
+        let mut pixels = if self.spare.len() as u64 == size {
+            std::mem::take(&mut self.spare)
+        } else {
+            Vec::new()
+        };
         self.charge(size)?;
         let size = usize::try_from(size).map_err(|_| Error::OffsetOverflow)?;
-        let mut pixels = Vec::new();
+        if !pixels.is_empty() {
+            let clear = if black { [0; 4] } else { [255, 255, 255, 0] };
+            render_rows(pixels.as_chunks_mut::<4>().0, width as usize, |_, row| {
+                row.fill(clear)
+            });
+            return Ok(pixels);
+        }
         pixels
             .try_reserve_exact(size)
             .map_err(|_| Error::LimitExceeded {
@@ -304,10 +331,17 @@ impl WorkingSet {
                 value: size as u64,
                 limit: self.limit,
             })?;
-        pixels.resize(size, 255);
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel[3] = 0;
+        if black {
+            pixels.resize(size, 0);
+            return Ok(pixels);
         }
+        // Initialize transparent white in one pass with a repeating RGBA block.
+        const CLEAR: [[u8; 4]; 256] = [[255, 255, 255, 0]; 256];
+        let block = CLEAR.as_flattened();
+        for _ in 0..size / block.len() {
+            pixels.extend_from_slice(block);
+        }
+        pixels.extend_from_slice(&block[..size % block.len()]);
         Ok(pixels)
     }
 }
@@ -1320,25 +1354,26 @@ impl<R: Read + Seek> ClipFile<R> {
                         working, count, false, true,
                     )?;
                 }
-                for (destination, source) in target
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(group.as_chunks::<4>().0)
-                {
-                    // Ordinary base opacity scales the finished stack. A tone
-                    // base already reflected its opacity into density before
-                    // clipping and receives no second attenuation here.
-                    let mut source = *source;
-                    let opacity = if base_tone.is_some() {
-                        256
-                    } else {
-                        base.opacity() as u32
-                    };
-                    source[3] = scaled_alpha(source[3], opacity);
-                    blend_over(base_mode, destination, source);
-                }
-                working.release(group.len() as u64);
+                // Tone opacity was already reflected into density before clipping.
+                let opacity = if base_tone.is_some() {
+                    256
+                } else {
+                    base.opacity() as u32
+                };
+                let width = dimensions.0 as usize;
+                let src = group.as_chunks::<4>().0;
+                render_rows(target.as_chunks_mut::<4>().0, width, |y, row| {
+                    for (destination, source) in row.iter_mut().zip(&src[y * width..]) {
+                        let mut source = *source;
+                        if source[3] == 0 {
+                            continue;
+                        }
+
+                        source[3] = scaled_alpha(source[3], opacity);
+                        blend_over(base_mode, destination, source);
+                    }
+                });
+                working.recycle(group);
             } else {
                 self.render_node(
                     database,
@@ -1594,41 +1629,55 @@ impl<R: Read + Seek> ClipFile<R> {
                 })?;
             let tables = correction_tables(correction.correction())?;
             let gradient = correction_gradient_table(correction.correction())?;
-            for (index, destination) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                if destination[3] == 0 {
-                    continue;
-                }
-                let color = if let Some(gradient) = &gradient {
-                    let index = (298_912 * u32::from(destination[0])
-                        + 586_611 * u32::from(destination[1])
-                        + 114_478 * u32::from(destination[2])
-                        + 500_000)
-                        / 1_000_000;
-                    gradient[index.min(255) as usize]
-                } else if let Some(tables) = &tables {
-                    std::array::from_fn(|channel| {
-                        tables[channel][usize::from(destination[channel])]
-                    })
-                } else {
-                    correction_color(
-                        correction.correction(),
-                        [destination[0], destination[1], destination[2]],
-                    )?
-                };
-                let mut strength = scaled_alpha(255, opacity);
-                if let Some(mask) = &mask {
-                    let value = mask.value(
-                        (index % dimensions.0 as usize) as i64,
-                        (index / dimensions.0 as usize) as i64,
-                    );
-                    strength = (u32::from(strength) * u32::from(value) / 255) as u8;
-                }
-                apply_blend(
-                    mode,
-                    destination,
-                    [color[0], color[1], color[2], strength],
-                    true,
-                );
+            let error = std::sync::OnceLock::new();
+            let correction = correction.correction();
+            render_rows(
+                target.as_chunks_mut::<4>().0,
+                dimensions.0 as usize,
+                |y, row| {
+                    for (x, destination) in row.iter_mut().enumerate() {
+                        if destination[3] == 0 {
+                            continue;
+                        }
+                        let color = if let Some(gradient) = &gradient {
+                            let index = (298_912 * u32::from(destination[0])
+                                + 586_611 * u32::from(destination[1])
+                                + 114_478 * u32::from(destination[2])
+                                + 500_000)
+                                / 1_000_000;
+                            gradient[index.min(255) as usize]
+                        } else if let Some(tables) = &tables {
+                            std::array::from_fn(|channel| {
+                                tables[channel][usize::from(destination[channel])]
+                            })
+                        } else {
+                            match correction_color(
+                                correction,
+                                [destination[0], destination[1], destination[2]],
+                            ) {
+                                Ok(color) => color,
+                                Err(e) => {
+                                    let _ = error.set(e);
+                                    return;
+                                }
+                            }
+                        };
+                        let mut strength = scaled_alpha(255, opacity);
+                        if let Some(mask) = &mask {
+                            let value = mask.value(x as i64, y as i64);
+                            strength = (u32::from(strength) * u32::from(value) / 255) as u8;
+                        }
+                        apply_blend(
+                            mode,
+                            destination,
+                            [color[0], color[1], color[2], strength],
+                            true,
+                        );
+                    }
+                },
+            );
+            if let Some(e) = error.into_inner() {
+                return Err(e);
             }
             *count += 1;
         } else if layer.is_folder() {
@@ -1673,24 +1722,21 @@ impl<R: Read + Seek> ClipFile<R> {
                         count,
                     )?;
                     paint_frame_borders(&mut group, dimensions, borders, working)?;
-                    for (index, (before, after)) in target
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(group.as_chunks::<4>().0)
-                        .enumerate()
-                    {
-                        if let Some(mask) = &mask {
-                            let m = mask.value(
-                                (index % dimensions.0 as usize) as i64,
-                                (index / dimensions.0 as usize) as i64,
-                            );
-                            interpolate_masked_pass(before, after, opacity, m);
-                        } else {
-                            interpolate_pass_group(before, after, opacity);
+                    let width = dimensions.0 as usize;
+                    let src = group.as_chunks::<4>().0;
+                    render_rows(target.as_chunks_mut::<4>().0, width, |y, row| {
+                        for (x, (before, after)) in
+                            row.iter_mut().zip(&src[y * width..]).enumerate()
+                        {
+                            if let Some(mask) = &mask {
+                                let m = mask.value(x as i64, y as i64);
+                                interpolate_masked_pass(before, after, opacity, m);
+                            } else {
+                                interpolate_pass_group(before, after, opacity);
+                            }
                         }
-                    }
-                    working.release(group.len() as u64);
+                    });
+                    working.recycle(group);
                 }
                 mode if calibrated_mode(mode) => {
                     let effects = database.layer_effects(*id, self.limits())?;
@@ -1916,23 +1962,27 @@ impl<R: Read + Seek> ClipFile<R> {
                     ((0, 0), dimensions)
                 };
                 let mut pixels = working.canvas(region.0, region.1)?;
-                for (y, row) in pixels.chunks_exact_mut(region.0 as usize * 4).enumerate() {
-                    for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        // Tiled material masks often expose only a small part of a page.
-                        if print_material
-                            && mask.as_ref().is_some_and(|m| {
-                                m.value(origin.0 + x as i64, origin.1 + y as i64) == 0
-                            })
-                        {
-                            continue;
+                render_rows(
+                    pixels.as_chunks_mut::<4>().0,
+                    region.0 as usize,
+                    |y, row| {
+                        for (x, pixel) in row.iter_mut().enumerate() {
+                            // Tiled material masks often expose only a small part of a page.
+                            if print_material
+                                && mask.as_ref().is_some_and(|m| {
+                                    m.value(origin.0 + x as i64, origin.1 + y as i64) == 0
+                                })
+                            {
+                                continue;
+                            }
+                            *pixel = frame.sample(
+                                &image,
+                                origin.0 + x as i64 - delta.0,
+                                origin.1 + y as i64 - delta.1,
+                            );
                         }
-                        *pixel = frame.sample(
-                            &image,
-                            origin.0 + x as i64 - delta.0,
-                            origin.1 + y as i64 - delta.1,
-                        );
-                    }
-                }
+                    },
+                );
                 working.release(bytes);
                 let len = pixels.len() as u64;
                 (
@@ -1997,6 +2047,50 @@ impl<R: Read + Seek> ClipFile<R> {
                     && database.layer_effects(*id, self.limits())?.is_none()
                     && expression::read(database, layer)?.is_none()
                 {
+                    if database.layer_color_effect(*id)?.is_none() {
+                        let offset = raster_offset(database, *id)?;
+                        let attr = source.attributes();
+                        // No neighboring samples or intermediate effect buffers are
+                        // needed. Decode directly into disjoint canvas bands.
+                        let bands: Vec<_> = target
+                            .as_chunks_mut::<4>()
+                            .0
+                            .chunks_mut(dimensions.0 as usize * 256)
+                            .map(std::sync::Mutex::new)
+                            .collect();
+                        if self.visit_alpha_tiles(database, &source, &|tile| {
+                            let tx = tile.index() % attr.block_grid_width() * 256;
+                            let ty = tile.index() / attr.block_grid_width() * 256;
+                            let x = offset
+                                .0
+                                .checked_add(i64::from(tx))
+                                .ok_or(Error::OffsetOverflow)?;
+                            let y = offset
+                                .1
+                                .checked_add(i64::from(ty))
+                                .ok_or(Error::OffsetOverflow)?;
+                            let size = (
+                                (attr.bitmap_width() - tx).min(256),
+                                (attr.bitmap_height() - ty).min(256),
+                            );
+                            place_alpha_tile(
+                                &bands,
+                                dimensions,
+                                tile.bytes(),
+                                (x, y),
+                                size,
+                                |dst, src, x, y| {
+                                    let coverage = mask.as_ref().map_or(255, |m| m.value(x, y));
+                                    blend_sample(mode, dst, src, opacity, coverage, alpha_lock);
+                                },
+                            );
+                            Ok(())
+                        })? {
+                            working.release(size + mask.as_ref().map_or(0, |m| m.charged));
+                            *count += 1;
+                            return Ok(());
+                        }
+                    }
                     let (image, offset) = self.decode_sparse_leaf(database, &source)?;
                     crop = offset;
                     image
@@ -2030,20 +2124,7 @@ impl<R: Read + Seek> ClipFile<R> {
             let (mut x, mut y) = if let Some(origin) = object_origin {
                 origin
             } else {
-                let offset = database.connection().query_row(
-                    "SELECT LayerOffsetX, LayerOffsetY, LayerRenderOffscrOffsetX, LayerRenderOffscrOffsetY FROM Layer WHERE MainId = ?1",
-                    params![id], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,i64>(1)?, row.get::<_,i64>(2)?, row.get::<_,i64>(3)?)),
-                )?;
-                (
-                    offset
-                        .0
-                        .checked_add(offset.2)
-                        .ok_or(Error::OffsetOverflow)?,
-                    offset
-                        .1
-                        .checked_add(offset.3)
-                        .ok_or(Error::OffsetOverflow)?,
-                )
+                raster_offset(database, *id)?
             };
             x = x
                 .checked_add(i64::from(crop.0))
@@ -5888,9 +5969,26 @@ fn expand_gray_alpha(image: RasterImage) -> Result<RasterImage> {
     let mut data = image.into_pixels();
     let len = data.len();
     data.resize(len.checked_mul(2).ok_or(Error::OffsetOverflow)?, 0);
-    for i in (0..len / 2).rev() {
-        let (g, a) = (data[2 * i], data[2 * i + 1]);
-        data[4 * i..4 * i + 4].copy_from_slice(&[g, g, g, a]);
+    // The upper half of the remaining input expands into non-overlapping
+    // space. Move that boundary down until only the first pixel remains.
+    let mut remaining = len / 2;
+    while remaining > 1 {
+        let split = remaining.div_ceil(2);
+        let (input, output) = data.split_at_mut(4 * split);
+        let src = &input[2 * split..2 * remaining];
+        for (dst, &[g, a]) in output
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<2>().0)
+        {
+            *dst = [g, g, g, a];
+        }
+        remaining = split;
+    }
+    if remaining != 0 {
+        let (g, a) = (data[0], data[1]);
+        data[..4].copy_from_slice(&[g, g, g, a]);
     }
     RasterImage::from_pixels(w, h, PixelFormat::Rgba8, data)
 }
@@ -5918,8 +6016,8 @@ fn plain_paper_fill(data: &[u8]) -> bool {
 // Normal-over copies nontransparent pixels verbatim to a clear backdrop.
 // Keep its transparent white for pixels erased by the final mask.
 fn finish_isolated_target(target: &mut [u8], width: u32, mask: Option<&Mask>) {
-    for (y, row) in target.chunks_exact_mut(width as usize * 4).enumerate() {
-        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+    render_rows(target.as_chunks_mut::<4>().0, width as usize, |y, row| {
+        for (x, pixel) in row.iter_mut().enumerate() {
             if pixel[3] != 0
                 && let Some(mask) = mask
             {
@@ -5930,7 +6028,7 @@ fn finish_isolated_target(target: &mut [u8], width: u32, mask: Option<&Mask>) {
                 *pixel = [255, 255, 255, 0];
             }
         }
-    }
+    });
 }
 
 fn paint_frame_borders(
@@ -6036,12 +6134,139 @@ fn blend_sample(
     apply_blend(mode, dst, src, alpha_lock);
 }
 
+// Each operation finishes before the next layer can observe the canvas.
+// Claim bands dynamically because artwork may occupy only a few dense rows.
+fn render_rows(
+    pixels: &mut [[u8; 4]],
+    width: usize,
+    render: impl Fn(usize, &mut [[u8; 4]]) + Sync,
+) {
+    let workers = (pixels.len() / (512 * 1024)).min(8);
+    let workers = if workers > 1 {
+        workers.min(std::thread::available_parallelism().map_or(1, usize::from))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+            render(y, row);
+        }
+        return;
+    }
+    let rows = (128 * 1024 / width).max(1);
+    let bands = std::sync::Mutex::new(pixels.chunks_mut(rows * width).enumerate());
+    let work = || loop {
+        let Some((index, band)) = bands.lock().unwrap().next() else {
+            break;
+        };
+        for (y, row) in band.chunks_exact_mut(width).enumerate() {
+            render(index * rows + y, row);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // The caller drains remaining work even if the OS refuses a thread.
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
+    });
+}
+
+fn raster_offset(database: &Database, id: i64) -> Result<(i64, i64)> {
+    let offset = database.connection().query_row(
+                    "SELECT LayerOffsetX, LayerOffsetY, LayerRenderOffscrOffsetX, LayerRenderOffscrOffsetY FROM Layer WHERE MainId = ?1",
+                    params![id], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,i64>(1)?, row.get::<_,i64>(2)?, row.get::<_,i64>(3)?)),
+                )?;
+    Ok((
+        offset
+            .0
+            .checked_add(offset.2)
+            .ok_or(Error::OffsetOverflow)?,
+        offset
+            .1
+            .checked_add(offset.3)
+            .ok_or(Error::OffsetOverflow)?,
+    ))
+}
+
+// Native RGBA tiles store a separate alpha plane followed by BGRx. Clip
+// before reading either plane, including the padded right and bottom edges.
+fn place_alpha_tile(
+    bands: &[std::sync::Mutex<&mut [[u8; 4]]>],
+    dimensions: (u32, u32),
+    bytes: &[u8],
+    (x, y): (i64, i64),
+    size: (u32, u32),
+    place: impl Fn(&mut [u8; 4], [u8; 4], i64, i64),
+) {
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = x
+        .saturating_add(i64::from(size.0))
+        .min(i64::from(dimensions.0));
+    let bottom = y
+        .saturating_add(i64::from(size.1))
+        .min(i64::from(dimensions.1));
+    if right <= left || bottom <= top {
+        return;
+    }
+    // The validated 256-square layouts have distinct byte counts.
+    let packed = bytes.len() == 16384;
+    let (alpha, color) = bytes.split_at(if packed { 8192 } else { 65536 });
+    let width = (right - left) as usize;
+    let mut row = top;
+    while row < bottom {
+        let mut band = bands[row as usize / 256].lock().unwrap();
+        let end = bottom.min((row / 256 + 1) * 256);
+        while row < end {
+            let start = (row - y) as usize * 256 + (left - x) as usize;
+            let out = (row as usize % 256) * dimensions.0 as usize + left as usize;
+            let dst = &mut band[out..out + width];
+            if packed {
+                for (i, pixel) in dst.iter_mut().enumerate() {
+                    let pos = start + i;
+                    let bit = 0x80 >> (pos % 8);
+                    if alpha[pos / 8] & bit != 0 {
+                        let g = u8::from(color[pos / 8] & bit != 0) * 255;
+                        place(pixel, [g, g, g, 255], left + i as i64, row);
+                    }
+                }
+            } else if color.len() == 65536 {
+                for (i, (&a, pixel)) in alpha[start..start + width].iter().zip(dst).enumerate() {
+                    if a != 0 {
+                        let g = color[start + i];
+                        place(pixel, [g, g, g, a], left + i as i64, row);
+                    }
+                }
+            } else {
+                let values = &color.as_chunks::<4>().0[start..start + width];
+                for (i, ((&a, &[b, g, r, _]), pixel)) in alpha[start..start + width]
+                    .iter()
+                    .zip(values)
+                    .zip(dst)
+                    .enumerate()
+                {
+                    if a != 0 {
+                        place(pixel, [r, g, b, a], left + i as i64, row);
+                    }
+                }
+            }
+            row += 1;
+        }
+    }
+}
+
 fn place_pixels(
     target: &mut [u8],
     dimensions: (u32, u32),
     image: &RasterImage,
     offset: (i64, i64),
-    mut place: impl FnMut(&mut [u8], [u8; 4], i64, i64),
+    place: impl Fn(&mut [u8], [u8; 4], i64, i64) + Sync,
 ) {
     let left = offset.0.max(0);
     let top = offset.1.max(0);
@@ -6059,11 +6284,13 @@ fn place_pixels(
     let width = (right - left) as usize;
     let src = image.pixels().as_chunks::<4>().0;
     let dst = target.as_chunks_mut::<4>().0;
-    for y in top..bottom {
+    let stride = dimensions.0 as usize;
+    let region = &mut dst[top as usize * stride..bottom as usize * stride];
+    render_rows(region, stride, |dy, dest_row| {
+        let y = top + dy as i64;
         let start = (y - offset.1) as usize * image.width() as usize + (left - offset.0) as usize;
-        let to = y as usize * dimensions.0 as usize + left as usize;
         let row = &src[start..start + width];
-        let out = &mut dst[to..to + width];
+        let out = &mut dest_row[left as usize..left as usize + width];
         for (i, (&pixel, dest)) in row.iter().zip(out).enumerate() {
             // Both ordinary blending and line overlays leave zero-alpha
             // source pixels untouched, including the toned multiply path.
@@ -6071,7 +6298,7 @@ fn place_pixels(
                 place(dest, pixel, left + i as i64, y);
             }
         }
-    }
+    });
 }
 
 fn colorize_branch(image: &mut RasterImage, color: Option<crate::LayerColorEffect>) {
@@ -6200,7 +6427,7 @@ impl FolderComposite<'_> {
             mode,
             alpha_lock,
         );
-        working.release(bytes);
+        working.recycle(image.into_pixels());
         Ok(())
     }
 }
@@ -6492,7 +6719,50 @@ fn blend_over(mode: i64, destination: &mut [u8], source: [u8; 4]) {
         destination.copy_from_slice(&source);
         return;
     }
+    if da == 255 && matches!(mode, 14 | 16) {
+        // On an opaque backdrop the second interpolation is the identity.
+        // The first has odd denominator 255, so a half tie is impossible.
+        for channel in 0..3 {
+            let d = u32::from(destination[channel]);
+            let s = u32::from(source[channel]);
+            let select = if mode == 14 { d } else { s };
+            let color = if select <= 127 {
+                (2 * d * s + 127) / 255
+            } else {
+                2 * (d + s - (d * s + 127) / 255) - 255
+            };
+            destination[channel] = ((d * (255 - sa) + color * sa + 127) / 255) as u8;
+        }
+        return;
+    }
     let alpha = (sa * 255 + da * (255 - sa) + 127) / 255;
+    if mode == 2 {
+        // Multiply rounds after backdrop interpolation, then truncates a
+        // weight-255 Q8 lerp. Equal alphas cancel the variable divisor.
+        for channel in 0..3 {
+            let d = u32::from(destination[channel]);
+            let s = u32::from(source[channel]);
+            let product = d * ((255 - sa) * 255 + s * sa);
+            let intermediate = if da == alpha {
+                // The reduced denominator is odd, so there are no half ties.
+                (product + 32512) / 65025
+            } else {
+                // The numerator is bounded by 255 * 255 * 65025.
+                let denominator = alpha * 65025;
+                let numerator = s * (alpha - da) * 65025 + product * da;
+                let rounded = (numerator + denominator / 2) / denominator;
+                // Exact half ties resolve down without the Q8 lerp.
+                if denominator % 2 == 0 && rounded * denominator == numerator + denominator / 2 {
+                    destination[channel] = (rounded - 1) as u8;
+                    continue;
+                }
+                rounded
+            };
+            destination[channel] = ((s + 255 * intermediate) / 256) as u8;
+        }
+        destination[3] = alpha as u8;
+        return;
+    }
     let p = f64::from(da) / f64::from(alpha);
     let t = f64::from(sa) / f64::from(alpha);
     let base = std::array::from_fn(|channel| f64::from(destination[channel]) / 255.0);
@@ -6501,27 +6771,7 @@ fn blend_over(mode: i64, destination: &mut [u8], source: [u8; 4]) {
     for channel in 0..3 {
         let d = base[channel];
         let s = source_color[channel];
-        let result = if mode == 2 {
-            // Multiply first interpolates the unquantized source-alpha blend
-            // with the source using backdrop alpha. Only then is that result
-            // rounded to a byte, followed by a truncated Q8 lerp of weight255.
-            // Rounding the opaque blend before the backdrop interpolation
-            // introduces errors that accumulate in nested groups.
-            let d8 = u32::from(destination[channel]);
-            let s8 = u32::from(source[channel]);
-            let denominator = u64::from(alpha) * 65025;
-            let numerator = u64::from(s8) * u64::from(alpha - da) * 65025
-                + u64::from(d8) * u64::from(da) * u64::from((255 - sa) * 255 + s8 * sa);
-            // Across the paired inverse ramps every exact half tie
-            // resolves to the lower byte, in either color direction.
-            let intermediate = (numerator + denominator / 2) / denominator;
-            let byte = if numerator % denominator * 2 == denominator {
-                numerator / denominator
-            } else {
-                (u64::from(s8) + 255 * intermediate) / 256
-            };
-            byte as f64 / 255.0
-        } else if mode == 10 {
+        let result = if mode == 10 {
             // Glow dodge quantizes source alpha to Q15 before its color product,
             // truncates the division to a byte, then interpolates with source color.
             let source_alpha_q15 = (sa * 32768 + 127) / 255;
@@ -6869,6 +7119,161 @@ mod tests {
             assert_eq!(pixel(2, 256, 64, locked), [79, 120, 160, 192]);
             for (a, opacity, mask) in [(0, 128, 255), (1, 0, 255), (1, 256, 0)] {
                 assert_eq!(pixel(a, opacity, mask, locked), [80, 120, 160, 192]);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_tile_placement_matches_interleaved_at_band_and_canvas_edges() {
+        let mut bytes = vec![0; 256 * 256 * 5];
+        let mut rgba = Vec::new();
+        for index in 0..256 * 256 {
+            let a = (index * 17) as u8;
+            let g = (index / 256) as u8;
+            bytes[index] = a;
+            let pos = 65536 + index * 4;
+            bytes[pos..pos + 4].copy_from_slice(&[29, g, 14, 0]);
+            if index / 256 < 249 && index % 256 < 233 {
+                rgba.extend_from_slice(&[14, g, 29, a]);
+            }
+        }
+        let image = RasterImage::from_pixels(233, 249, PixelFormat::Rgba8, rgba).unwrap();
+        for offset in [
+            (-129, 71),
+            (11, -8),
+            (234, 243),
+            (i64::MIN, 0),
+            (0, i64::MAX),
+        ] {
+            let mut expected = vec![127; 260 * 309 * 4];
+            let mut actual = expected.clone();
+            place_pixels(
+                &mut expected,
+                (260, 309),
+                &image,
+                offset,
+                |dst, src, x, y| blend_sample(2, dst, src, 179, (x + y) as u8, false),
+            );
+            let bands: Vec<_> = actual
+                .as_chunks_mut::<4>()
+                .0
+                .chunks_mut(260 * 256)
+                .map(std::sync::Mutex::new)
+                .collect();
+            place_alpha_tile(
+                &bands,
+                (260, 309),
+                &bytes,
+                offset,
+                (233, 249),
+                |dst, src, x, y| blend_sample(2, dst, src, 179, (x + y) as u8, false),
+            );
+            assert!(actual == expected);
+        }
+    }
+
+    #[test]
+    fn scratch_canvas_clears_previous_pixels_and_obeys_high_water_mark() {
+        let mut working = WorkingSet {
+            limit: 1024 * 1024,
+            ..WorkingSet::default()
+        };
+        let mut first = working.canvas(512, 512).unwrap();
+        first.fill(73);
+        working.recycle(first);
+        let second = working.filled_canvas(512, 512, true).unwrap();
+        assert!(second.iter().all(|b| *b == 0));
+        working.recycle(second);
+        let third = working.canvas(512, 512).unwrap();
+        assert!(
+            third
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [255, 255, 255, 0])
+        );
+        working.recycle(third);
+        working.charge(1).unwrap();
+        assert_eq!(working.spare.capacity(), 0);
+        assert!(working.canvas(512, 512).is_err());
+    }
+
+    #[test]
+    fn opaque_overlay_and_hard_light_match_two_stage_blending() {
+        for mode in [14, 16] {
+            for d in 0..=255_u8 {
+                for s in 0..=255_u8 {
+                    let base = f64::from(d) / 255.;
+                    let color = pure_blend(mode, [base; 3], [f64::from(s) / 255.; 3])[0];
+                    for a in [1, 26, 127, 128, 169, 200, 254, 255] {
+                        let t = f64::from(a) / 255.;
+                        let expected = (((1. - t) * base + t * color) * 255.).round() as u8;
+                        let mut dst = [d, d, d, 255];
+                        blend_over(mode, &mut dst, [s, s, s, a]);
+                        assert_eq!(dst, [expected, expected, expected, 255]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gray_expansion_keeps_odd_row_tails_and_hidden_color() {
+        for width in [1, 2, 3, 7, 8, 9, 255, 256, 257] {
+            let bytes: Vec<_> = (0..width * 6).map(|n| (n * 97 + 1) as u8).collect();
+            let expected: Vec<_> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|&[g, a]| [g, g, g, a])
+                .collect();
+            let image = RasterImage::from_pixels(width, 3, PixelFormat::GrayAlpha8, bytes).unwrap();
+            assert_eq!(expand_gray_alpha(image).unwrap().pixels(), expected);
+        }
+    }
+
+    #[test]
+    fn row_bands_preserve_absolute_coordinates_and_visit_each_pixel_once() {
+        let width = 2049;
+        for height in [3, 1025] {
+            let mut pixels = vec![[0; 4]; width * height];
+            render_rows(&mut pixels, width, |y, row| {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    assert_eq!(*pixel, [0; 4]);
+                    *pixel = ((y * width + x + 1) as u32).to_le_bytes();
+                }
+            });
+            for (i, pixel) in pixels.into_iter().enumerate() {
+                assert_eq!(u32::from_le_bytes(pixel) as usize, i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn multiply_matches_wide_reference_across_alpha_pairs() {
+        for sa in 1..=255_u64 {
+            for da in 1..=255_u64 {
+                let alpha = (sa * 255 + da * (255 - sa) + 127) / 255;
+                let denominator = alpha * 65025;
+                for (d, s) in [
+                    (255, 255),
+                    (0, 255),
+                    (255, 0),
+                    (127, 129),
+                    (sa, da),
+                    (da, sa),
+                ] {
+                    let numerator = s * (alpha - da) * 65025 + d * da * ((255 - sa) * 255 + s * sa);
+                    let rounded = (numerator + denominator / 2) / denominator;
+                    let expected = if numerator % denominator * 2 == denominator {
+                        numerator / denominator
+                    } else {
+                        (s + 255 * rounded) / 256
+                    } as u8;
+                    let mut dst = [d as u8, d as u8, d as u8, da as u8];
+                    blend_over(2, &mut dst, [s as u8, s as u8, s as u8, sa as u8]);
+                    assert_eq!(dst, [expected, expected, expected, alpha as u8]);
+                }
             }
         }
     }

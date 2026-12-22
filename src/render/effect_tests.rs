@@ -3300,3 +3300,34 @@ fn sparse_leaf_preserves_offset_and_cropped_edge_pixels() {
     assert_eq!(at(&result.image, 520, 268), [2, 3, 4, 255]);
     assert_eq!(at(&result.image, 8, 12)[3], 0);
 }
+
+#[test]
+fn parallel_tiles_visit_each_edge_once_with_partial_alpha() {
+    // A non-divisible grid exercises the final interleaved scheduling round.
+    let (width, height) = (1541, 1027);
+    let mut builder = RasterDocumentBuilder::new(width, height, Limits::default()).unwrap();
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[(x / 256) as u8, (y / 256) as u8, 37, 134]);
+        }
+    }
+    let image =
+        RasterImage::from_pixels(width, height, PixelFormat::Rgba8, pixels.clone()).unwrap();
+    builder
+        .add_layer(image, RasterLayerOptions::new("bands"))
+        .unwrap();
+    let (mut clip, db) = setup_builder(builder);
+    let source = db.layer_raster_source(3).unwrap().unwrap();
+    assert!(clip.decode_raster(&db, &source).unwrap().pixels() == pixels);
+    let result = clip
+        .render_with_database_and_fonts(
+            &db,
+            2,
+            RenderOptions::default(),
+            None,
+            Some(&RenderState::default()),
+        )
+        .unwrap();
+    assert!(result.image.pixels() == pixels);
+}

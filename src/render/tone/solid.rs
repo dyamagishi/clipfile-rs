@@ -24,16 +24,29 @@ pub(in crate::render) fn apply(
     );
     let width = image.width() as usize;
     let [x, y] = effect.dot_position().map(|v| v as i64);
-    for (i, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
-        let black = screen.at(
-            (i % width) as i64 + origin.0 - x,
-            (i / width) as i64 + origin.1 - y,
-        );
-        pixel.r = if black { 0 } else { 255 };
-        pixel.g = pixel.r;
-        pixel.b = pixel.r;
-        pixel.a = if black { 255 } else { 0 };
+    // A horizontal translation of area/gcd(bx,by) is a lattice vector.
+    // Keep the world phase for the first period, then copy complete repeats.
+    let (mut u, mut v) = (bx, by);
+    while v != 0 {
+        (u, v) = (v, u % v);
     }
+    let period = ((bx * bx + by * by) / u) as usize;
+    super::super::render_rows(image.rgba_samples_mut(), width, |dy, row| {
+        let mut filled = width.min(period);
+        for (dx, pixel) in row[..filled].iter_mut().enumerate() {
+            let black = screen.at(dx as i64 + origin.0 - x, dy as i64 + origin.1 - y);
+            *pixel = if black {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 0]
+            };
+        }
+        while filled < width {
+            let n = filled.min(width - filled);
+            row.copy_within(..n, filled);
+            filled += n;
+        }
+    });
 }
 
 // At 600 dpi / 5 LPI the projected side is at most ceil(120√2 + 1).
