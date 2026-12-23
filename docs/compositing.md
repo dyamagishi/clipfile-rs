@@ -4,6 +4,8 @@ The `render` feature adds `ClipFile::render_canvas(canvas_id, RenderOptions)`.
 It is unreleased; use this checkout or a pinned Git dependency while it is being
 calibrated, rather than the published 1.1.0 crate.
 
+2026-12-15 に再測定した [レイヤー効果32条件の結果と判定基準](layer-effects-coverage.md) は別紙にまとめた。
+
 本書に記載したCSP比較の件数・精度は過去の実測記録であり、現在のソースで
 再検証した結果ではない。現行の通常テストは外部データを取得せず、内部生成入力を
 用いて回帰を検出する。CSP出力との新たな同等性を保証するものではない。
@@ -42,6 +44,69 @@ buffer. Text objects use their own saved raster when available. Otherwise,
 supported horizontal and vertical layouts are shaped using installed fonts.
 Object pixels pass through the existing layer-mask, border, opacity, and
 blend stages. Reconstructed paths and font rendering are approximations.
+
+### Balloon outlines
+
+The 600 dpi balloon fixtures also cover a straight triangular tail or
+a chain of four-knot thought bubbles after a solid frame. The renderer
+uses the parent pen for both and anchors text to the parent frame alone.
+The triangular join expects both base points inside a simple frame and
+one boundary intersection on each side. Bent tails remain unverified.
+
+Supported half-thickness flat pens use the saved `BrushStyle.RotationBase`
+angle in degrees clockwise. The renderer measures distance in the rotated
+pen coordinates and uses the same ellipse for pointed joins. A missing
+angle defaults to zero. Dynamic rotation and individual brush impressions
+remain unverified.
+
+### Fonts for uncached lettering
+
+For ordinary point text and text anchored to a single balloon, the renderer
+uses a valid object raster first. If it is absent, the default renderer loads
+system fonts once per canvas, matches PostScript, family or full face names,
+and searches for substitute glyphs when needed. A missing required glyph
+produces an error. Vertical and horizontal layout are supported. Font outlines
+can differ from CSP in metrics, hinting and antialiasing.
+
+For uncached balloon dialogue the 600 dpi checks cover uniform-size
+Japanese lines and columns with percentage line spacing, corner brackets,
+compressed Japanese commas and stops, sideways ASCII columns and a single
+horizontal digit pair in a vertical Japanese line. Some settings are inferred
+from the saved advance box. The style checks include whole-object bold, italic, horizontal underline
+and strikeout, and disabling text antialiasing independently of the balloon
+outline. Bold uses a heavy face in the named family when available and
+otherwise approximates synthetic weight. Decorations use font metrics.
+Mixed-weight and slanted text reads UTF-16 ranges from tag 11. Partial
+underlines and strikeouts follow tags 16 and 20. Mixed-size tests cover
+single-line Japanese dialogue, with size changes relative to the first
+character. For mixed families, tag 11 display names are matched to tag 57
+PostScript names per range. A range without a name inherits the first
+character's face. Tests include vertical and horizontal switches between
+Meiryo, Yu Gothic and Yu Mincho, including a simultaneous weight and size
+change. Arbitrary punctuation sequences,
+rich formatting and other fonts may use different metrics.
+
+Add local font files to the system collection with repeated `--font` arguments.
+This makes faces available for matching without changing the document or
+installing them. It does not force a different font on all text.
+
+```console
+cargo run --features render,image --example export_canvas -- input.clip 2 output.png --font lettering.otf
+```
+
+To restrict rendering to an explicit set of fonts, use the library API.
+
+```rust
+let mut fonts = clipfile::FontDatabase::new();
+fonts.load_font_file("lettering.otf")?;
+// Optionally call fonts.load_system_fonts() to add installed faces.
+let page = clip.render_canvas_with_fonts(2, clipfile::RenderOptions::default(), &fonts)?;
+```
+
+The report counts separately drawn text objects in `cached_text_objects` and
+`font_text_objects`. Text already baked into a whole layer is excluded.
+`substituted_font` indicates that at least one visible non-space character used
+a substitute face.
 
 ## 過去のCSP実測範囲
 
@@ -82,6 +147,17 @@ ongoing and was not covered by the original independent review.
 
 The renderer now evaluates brightness/contrast, levels, tone curves,
 hue/saturation/luminosity, color balance, inversion, posterization and threshold.
+For tone curves with fixed black and white output endpoints and for rising
+three-point curves with lifted black and fixed white, evaluate each
+RGB channel first, pass the rounded 16-bit word through the master curve,
+then take the high byte. Use 32 straight segments per quadratic B-spline
+span. Compute the slope from the original vertices in input coordinates
+0 to 65536 and output coordinates 0 to 65535. Start each run at the rounded
+input position with the original output value. An identity channel still
+converts between these coordinate ranges. Other output endpoints retain
+the earlier sampled spline path. See the [curve comparisons](layer-effects-status.md)
+for the measured range of control counts.
+
 Gradient maps have implementations for normal RGB, Oklab and linear RGB mixing.
 Native perceptual mixing supports 2 through 8 ordered stops at positions 0 through
 32768, including coincident positions, the implicit interpolation curve and
@@ -107,7 +183,16 @@ Native matrix crosses eight constant or spatial Gray8 masks, clipping off/on
 and eight source-alpha patterns, with representative blend modes and opacities.
 All components remain within one. Perceptual maps use the existing correction
 mask placement, mask arithmetic and clipping path; unmeasured effect
-combinations and correction layers used as clipping bases remain unsupported.
+combinations remain unsupported.
+
+A visible normal correction at full opacity can act as the base of one
+clipped normal raster with no other effects at 50% or 100% opacity. The
+correction operates directly on the accumulated backdrop. The following
+raster then composites normally onto the corrected backdrop, including
+its alpha. For example two alpha-128 pixels yield alpha 191 here, while
+a raster clipping base would preserve alpha 128. The default correction
+mask was left white in the native comparisons. Other upper layer types,
+multiple clipped companions and non-normal blend modes are unqualified.
 Other perceptual stop layouts and curve states remain unsupported. Extended gradient
 metadata preserves the raw mixing and brightness selectors. Stop positions,
 color-presence words and explicit curves are interpreted only within the
@@ -129,7 +214,31 @@ equivalence has not been achieved.
 Measured layer-color mapping and outer edges have initial implementations.
 Layer color decodes the high byte of each saved main/sub RGB word, then maps
 integer luminance between those RGB8 endpoints while retaining alpha.
-Edge widths from 0.1 through 10 have been measured in simple
+Round the sub-color weight to Q15 first, using
+`w = (luminance * 32768 + 127) / 255` with integer division.
+The channel result is `(main * (32768 - w) + sub * w + 16384) >> 15`.
+A single rounding after interpolation can miss a byte near half steps.
+When drawing opacity reflection is disabled, the second and fourth words
+of the five-word trailer select antialiasing and opacity reflection,
+respectively. The supported standalone normal raster path computes the
+border underlay directly. For a nontransparent sample at distance d and
+width w, quantize each coverage with
+`max(0, ceil(256 * clamp(x, 0, 1)) - 1)`. The outer coverage uses
+`w + 1.5 - d`, and the inner one uses
+`clamp(w + 0.5 - d, 0, 1) * min(w - 0.5, 1)`. Interpolate the two integers
+by source alpha, truncating the result. With antialiasing disabled, values
+below 128 become transparent and the rest opaque. Take the maximum of
+overlapping contributions, then composite the original over the underlay.
+The UI clamps these widths to at least 1 pixel.
+
+White edges combined with the default circular tone support integer
+widths 1 through 32. For widths of at least 2, nonzero source alpha fills
+the interior. The outer ring uses a minimum source alpha per squared
+distance before screening. A 72-pixel grid isolates all 256 alpha values
+even at width 32. A second arrangement with overlapping outlines and
+points at the canvas edges matches native RGBA at widths 11, 16, 23 and 32.
+
+With reflection enabled, edge widths from 0.1 through 10 have been measured in simple
 normal-mode, full-opacity contexts. The maximum over the edge kernel supplies
 an alpha target. The edge-only underlay is recovered by removing foreground
 coverage and rounding to a byte, before recomposing alpha with normal mode's
@@ -171,7 +280,23 @@ commands establishes these states; attaching a mask reference to kind1 alone
 does not establish an equivalent Native document. Toggling compatibility
 saving did not repair that incorrectly constructed state.
 
-For these raster edges, expand the edge first, then apply the existing layer
+For type 3 raster layers, EffectRangeType 1 masks the input once before
+effect evaluation. Truncate source alpha times mask coverage divided by 255.
+Zero coverage clears RGB too. Positive coverage preserves RGB even if alpha
+truncates to zero, which affects the minimum color weight in standard watercolor.
+In ordinary image range, unreflected borders instead mask the expanded
+underlay and source independently before normal-over. Binary masks alone
+cannot distinguish that rule from masking the merged result. See the
+[42 native range comparisons](layer-effects-status.md).
+
+At half opacity an unmasked raster with an unreflected edge draws the
+border first, then the ink, each with its own scaled alpha. On a clipped
+layer both passes preserve the base alpha. When the effect is on the base
+itself, the base opacity scales the completed clipping group once. The
+native checks use a 3px blue edge with both antialias settings. Sparse
+points distinguish the two settings on the base and the standalone layer.
+
+For reflected raster edges in image range, expand the edge first, then apply the existing layer
 opacity, truncated byte-mask product and leaf blend. Native binary and partial
 mask controls distinguish this order from premasking or rounding the mask
 product. Two fresh independent matrices contain 224 cells each, one per outside
@@ -185,8 +310,21 @@ one edge layer paired with one ordinary normal raster in a clipping stack,
 with the edge as base or clipped sibling, and with a disabled, black-outside
 or white-outside mask. The measured edge/companion opacity pairs are
 0/256, 1/255, 17/128, 63/127, 127/63, 128/17, 255/1 and 256/0.
-These pairs do not establish every opacity combination or multiple clipping
-companions. Other combinations require separate qualification.
+These pairs do not establish every opacity combination. Separate native
+tests cover an ordinary raster base at full opacity and an upper reflected
+edge at 128 or 256. The two-layer matrix also includes both watercolor
+styles, line extraction, circle tone and layer color in either role.
+For three normal raster layers the measured base opacity is 256 and both
+clipped siblings use 128. For four layers the measured opacities alternate
+between 256 and 128, starting with either value. Evaluate each raster
+independently before painting in tree order with the base alpha locked.
+Each raster can have its own layer color. In the combined three-layer
+tests, the color applies after screening or line extraction and before
+white edge expansion. A reflected tone consumes opacity when generating
+the screen. Ordinary base opacity scales the finished stack once.
+The [clipping matrix](layer-effects-status.md) records the measured
+orders. The renderer uses the same loop for additional siblings, which
+have not been compared beyond four visible rasters.
 
 A separate normal-blend raster subset combines layer color with an outer edge
 in full-image range 0. It admits plain opacity 127/256, a black-outside mask
@@ -196,13 +334,13 @@ edge widths 0.5/2/5/10, new endpoint colors and opaque/low/spatial alpha;
 all RGBA components match exactly, including the independent canvas and tile
 crossings. Layer color maps the source before edge expansion, followed by the
 existing mask, opacity and clipping stages. The reversed color/edge order
-fails both sets. Colored clipping does not inherit the standalone edge's
-other opacity pairs, mask ranges or multiple-companion contexts.
+fails both sets. The separate three-layer tests use the default white 3px edge. Their
+results do not extend to arbitrary colored edge settings.
 
 A second finite normal-blend raster subset combines an outer edge with a
 luminance circular tone at 72 dpi, 30 LPI and 45 degrees. Opacity reflection
 is on, posterization is off, position is `(0,0)`, and layer color is disabled.
-The admitted edge widths are 0.5/2/5/10. Contexts are plain opacity 127/256,
+The admitted edge widths in this 30 LPI profile are 0.5/2/5/10. Contexts are plain opacity 127/256,
 a black-outside output mask at opacity 128, or a clipped opacity-255 layer
 over one plain opacity-256 companion, all in full-image effect range.
 The edge envelope uses the original source alpha, with measured radial alpha
@@ -223,9 +361,9 @@ Contexts are plain opacity 127/256, a black-outside mask at opacity 128,
 or a clipped opacity-255 layer over one ordinary opacity-256 companion.
 The combined layer cannot itself be a clipping base.
 
-Standard watercolor runs before tone generation. Its blurred RGB intermediate
-uses source/ring weight normalization before the tone threshold; the
-standalone watercolor path retains its measured output normalization.
+Standard watercolor runs before tone generation. The blurred RGB intermediate
+uses the same source/ring normalization for tone and standalone rendering.
+The earlier comparisons below describe the version tested at that time.
 Four calibration and four original independent conditions, followed by four
 fresh independent confirmations after a rounding correction, agree exactly.
 The retained watercolor-only intermediate and all 322 related documents also
@@ -266,6 +404,25 @@ luminance, reflected opacity and no posterization: folder opacity enters the
 composed density before tone generation, followed by the output mask. Layer
 color maps the composed children before ordinary opacity, mask and blending;
 four declared main/sub color pairs were used for its additional matrix.
+
+Additional [folder comparisons](layer-effects-status.md) use a Multiply
+child over an external backdrop. The saved pass-through selector remains
+30 when enabling a boundary or tone, but those effects isolate the folder
+like normal mode. A layer color alone keeps pass-through and gives the same
+output as the unmodified pass-through control. The 60 LPI 72 dpi image-color
+circle tone was checked along with both boundary styles at 100% and 50%.
+For Multiply, exact half ties in the intermediate rational color produce
+the lower output byte on the inverse gray ramp across all 256 alpha values.
+
+The normal full-opacity folder matrix also covers ten combinations of
+boundary, circle tone and layer color, plus all fifteen nonempty selections
+at both ranges with a feathered mask. The tone envelope uses the unscreened
+alpha and its full dilation radius even though the folder has no output
+padding. In image range the envelope and ink receive separate output masks.
+In masked-image range watercolor and tone each read through the mask, so
+the screen samples the watercolor result through the mask a second time.
+Use the cropped watercolor origin for both mask sampling and screen phase.
+Layer color maps the screened pixels before placement.
 
 Native folder contents are clipped to the canvas before an outer edge;
 saved leaf pixels outside the canvas can still contribute to that edge.
@@ -314,9 +471,14 @@ normal clipping on either side of one plain raster companion at opacity256,
 or multiply blending, with own opacity1/127/255/256. Original calibration and
 independent inputs remain fixed; after an alpha-word correction, a fresh
 16-condition independent comparison also passes without replacing the first
-failure record. The source's seven-bit alpha level is expanded to Q15 by bit
-repetition, rather than adding one to every nonzero level. That extra low bit
-could skip an output alpha and amplify a one-level difference after multiply.
+failure record. The earlier model expanded the seven-bit source alpha by bit repetition.
+Subsequent EX 5.1.4 ramps distinguish the original low bit from a repeated
+high bit. The source and neighborhood now use 258 times the upper seven
+bits plus the original low bit. Output alpha uses upper-inclusive bins of
+128 words. In the blurred blend only the color weight has a minimum of one.
+See [layer effect measurements](layer-effects-status.md) for current checks.
+The historical mask, clipping and multiply comparisons have not been
+repeated with this change.
 Another 32 fixed conditions cover normal-blend standard watercolor with genuine
 black- or white-outside masks, effect range 0/1 and opacity 1/127/255/256.
 Range 1 first quantizes source alpha times the mask to a byte, then runs the
@@ -351,10 +513,11 @@ row from distance and maximum queries. Neighborhood alpha uses the same
 Q15 word expansion before the blurred and unblurred branches. Keeping the
 old lower-precision expansion in the unblurred path could change alpha by
 one and amplify that difference when compositing the completed watercolor.
-The folder input clears RGB under zero alpha before filtering, so the
-group's transparent clear color cannot leak into newly nontransparent blur
-pixels. A paired raster and folder control produce identical Native output
-for all 16 matched inputs. Word conversions remain finite-matrix models.
+For folder input, a row containing painted pixels clears RGB under zero
+alpha before filtering. A fully transparent row keeps its clear color,
+which affects the minimum source weight between rows of tone dots. Both
+the original ramp and an independent inverse gray ramp distinguish these
+cases when the backdrop is hidden. Word conversions remain finite-matrix models.
 Only the affected bounds and filter margin are allocated, with scratch and
 output storage charged before allocation. Combined effects and additional
 contexts beyond the declared matrix remain unfinished. Circular tone rendering supports the measured
@@ -366,6 +529,16 @@ in density order and shrinks the remaining
 corner holes, preserving the radius termination and raster scan order. It
 constructs the Q12 screen and Bayer dither procedurally. Luminance is quantized
 before the integer alpha product; combining these stages changes binary pixels.
+For standalone image-color circular screens at 45 degrees with a projected
+component above 14 pixels, the renderer instead uses a radial transfer.
+It projects distances from the nearest dark dot using a scale of
+`0.7071 * sqrt(2)`. For a white hole, the major coordinate measured from
+the hole becomes `1 - (1 - major) * scale`. Using the same radial offset
+for all directions loses single-word transitions. The fitted area gain is
+6430.8374 up to half a cell, followed by an angular sweep from 1608 to 2047.
+The [measurement matrix](layer-effects-status.md) separates 15 full-period
+luminance charts from 12 larger screens sampled near their thresholds.
+
 An independent set of 384 colored and partially transparent inputs validates
 the eight-frequency model at 0 and 45 degrees, including phase shifts and both
 density sources. A separate independent 256-cell Native holdout validates the
@@ -409,7 +582,11 @@ and both density sources. The stored frequency is inactive for noise; the eight
 frequencies listed above are accepted. The raw size and coefficient words are
 available through `LayerToneEffect` without discarding future values. The
 measured UI bounds are size 10 through 1000 and coefficient zero through 1000;
-only the listed finite settings are qualified for rendering.
+the listed finite settings apply to the earlier raster contexts. Standalone
+image-color noise with a zero-leading raster trailer and stored 60 LPI now
+accepts both UI ranges at 72 and 600 dpi, integer angles from 0 through 359
+degrees and integer positions from -100 to 100 on each axis. See
+[layer effects coverage](layer-effects-status.md) for the individual comparisons.
 The function uses a fixed permutation and unit-gradient
 basis, single-precision cubic interpolation and a density mapping generated from
 512 by 512 samples. These coefficients define the function independently of
@@ -422,11 +599,11 @@ RGBA component. A further 640-cell parameter calibration and independent
 320-cell matrix cross the listed sizes, coefficients, angles and density sources
 with new colors, alpha patterns and offsets, again matching exactly. Rotation
 repeats each quarter turn while the stored angle selects the stretch axis.
-Clamped axis frequencies select one or one-and-a-half octaves. At most forty
-immutable density mappings are generated lazily. A separate Native promotion
+Clamped axis frequencies select one or one-and-a-half octaves. A bounded
+cache holds up to 160 mappings keyed by the clamped frequencies, octave
+and pattern origin. A separate Native promotion
 of the old 8-LPI diagnostic confirms that the inactive frequency does not change
-the noise pixels. The same raster effect-context restrictions apply. Other
-noise sizes, coefficients, resolutions and angles remain unsupported.
+the noise pixels. The same raster effect-context restrictions apply.
 
 At 72 dpi, the raster tone state also supports layer opacities 0, 1, 17, 63,
 127, 128 and 255 in addition to 256. Its enabled opacity-reflection control
@@ -455,8 +632,7 @@ The API preserves the word for other selectors and future values. A measured
 solid-fill layout now supports selector 2 Noise tone at 72 dpi, 60 LPI, size 23,
 coefficient 0, angle 45 and position zero. This initial subset requires a
 256-by-32 RGB8 canvas, normal full opacity, a root-level solid primitive and a
-present full-white Gray8 mask. Other fill layouts, dimensions, masks and effect
-combinations remain explicit errors. Generation uses the specified percentage,
+present full-white Gray8 mask. These restrictions apply to the noise fill. Generation uses the specified percentage,
 rounded to a byte before querying the generated noise distribution, followed
 by a floating-point noise comparison; the underlying solid RGB is independent
 of this density. Eight calibration snapshots and eight fresh independent
@@ -465,6 +641,19 @@ endpoints and independently changed solid colors. They were saved, exported
 and reopened in CSP before the Rust comparison. This primitive path does not
 decode or substitute the fill layer's default-white render-cache metadata. A missing
 fill cache is not replaced with a guessed raster density.
+
+Simple Tone also supports a circular specified-density solid fill at 72 and
+600 dpi with 5–85 LPI, integer angles below 360 degrees, position zero
+and full opacity. Project the fractional pitch onto the two axes before
+rounding. Reduce canvas coordinates to one lattice cell and use the stored
+percentage to select a radius. Candidates reached in the same radial step
+are taken in row order. Small diagonal cells switch to scan order with
+the lattice vertex last at contact. Three measured transitions keep a
+whole radial shell together, changing the rounded count by one site.
+Apply the mask after screening, independent of inactive gradient bounds
+in the solid record. The [fill comparisons](layer-effects-status.md)
+cover sampled frequencies, angles, masks and densities. Other shell
+transitions and nested or clipped fills remain unverified.
 
 The stored "reflect layer opacity" word is available through
 `LayerEffects::tone_opacity_reflection_raw`. At 72 dpi, an unmasked,
@@ -492,11 +681,12 @@ outside this posterization qualification.
 `LayerToneEffect::dot_position` retains the stored X/Y coordinates. The
 measured 72-dpi unmasked, normal-blend pixel context admits positions `(0,0)`,
 `(-7,3)`, `(7,-3)` and `(1,1)`, with either opacity-reflection setting and
-posterization off. Other positions and combined contexts remain rejected.
+posterization off. The standalone circle and noise screens described in
+[layer effects coverage](layer-effects-status.md) admit additional positions.
 Pattern movement retains the world's 256-pixel render-tile boundaries and
 shifts the initial screen point inside each tile. Noise additionally rebuilds
-its unrotated 512-square empirical distribution for the stored origin. At most
-160 immutable distributions cover the admitted parameter pairs and positions.
+its unrotated 512-square empirical distribution for the stored origin. The cache
+evicts the oldest entry when inserting a new mapping at capacity.
 After a one-pixel tile-boundary failure was retained and corrected, a fresh
 864-cell all-shape matrix and the unchanged independent 480-cell noise-control
 matrix agree exactly in every RGBA component.
@@ -515,7 +705,17 @@ before tone generation and its opacity-reflection stage; layer color follows
 generation. A former unreflected-color diagnostic was separately saved and
 exported in CSP with its original source pixels and settings, also matching
 exactly. Masks, clipping and other resolutions remain outside this combined
-qualification. Shifted posterization without layer color remains unqualified.
+qualification.
+
+For a standalone normal raster layer without a mask or clipping, the
+60 LPI circular screen at 45 degrees also supports density controls at
+600 dpi. Both 72 and 600 dpi were checked with image color and luminance,
+at full opacity and half opacity, with and without the default two-node
+posterization. At half opacity the reflection switch determines whether
+opacity changes dot coverage or attenuates the final ink. Posterized
+screens without layer color were also checked at offset (-7,3) at half
+opacity. The renderer shares the 72 dpi node evaluator for up to eight
+nodes. The new measurements only cover the default pair at 600 dpi.
 
 An additional eight-condition calibration/independent subset covers layer color
 with a luminance-density circular tone at 72 dpi, 30 LPI and 45 degrees,
@@ -554,6 +754,91 @@ binary output. A four-cell order calibration and an independent 576-cell
 matrix cover all 24 shapes, opacities 17/127/256, four mask patterns, both
 density sources and shifted mask coordinates with exact RGBA agreement.
 Other effect-range values and contexts remain rejected.
+
+For the EX raster records at 72 dpi, the feathered-mask comparisons cover
+all 24 shapes at 60 lpi and 45 degrees, plus circular tones at half opacity
+with both density sources, posterization and opacity reflection. With an
+edge and a screen, range 1 masks their shared source once. Range 0 masks
+the expanded envelope and the ink independently at placement. Watercolor
+instead feeds its output to the screen. In range 1 both stages read through
+the mask, so a cropped water result uses its updated canvas origin for the
+second lookup. This also holds with layer color enabled. See the
+[comparison matrix](layer-effects-status.md) for the measured contexts.
+
+For the measured two-raster clipping pairs, one layer has the default
+72 dpi effects at full or half opacity, with or without a black-default
+mask. The other layer is plain at full opacity. For a screened base, apply
+opacity to screen density. Leave the edge underlay and line at full
+strength and skip the final group attenuation. For a screened upper layer,
+attenuate its line separately before applying the output mask. Even when
+the line truncates to zero, a positive input with positive mask and opacity
+still participates in the last Multiply interpolation. If the upper raster is masked, place its branches directly over the
+base, preserving base alpha at each step. The extracted line multiplies
+the screen **and the base visible through it**. Over unscreened watercolor
+it uses Normal. For a reflected 3 px edge with a line, paint the edge
+underlay and the line separately. At a break in an opaque run this
+clipped underlay can pick up translucent coverage across the break.
+The isolated layer retains the opaque-run rule.
+
+In the same masked raster setting, line extraction reads the original
+pixels independently of watercolor and tone. In image range the two
+outputs receive the mask separately before the line is placed over water
+(Normal) or screened ink (Multiply). For a nonempty line sample attenuated
+to zero by a positive mask, Multiply still interpolates each nontransparent
+backdrop channel as `(255 * backdrop + line) / 256` with truncation.
+For extracted lines with the default reflected 3 px edge, the underlay
+retains the outermost opaque sample. Across a gap the opposite opaque run
+contributes along the row or column through distance four, with coverage
+255 through three and 127 at four. Separate isolated-point and gap controls
+distinguish this from diagonal expansion. These measurements cover default
+line controls on black-default feathered masks.
+
+Layer and mask translations use separate cache origins. Add the layer
+offset to its render cache offset for pixels. For the mask, add the layer
+offset, relative mask offset and mask cache offset. A (-109,+94) drag on
+the 256 px ramp resulted in a (-256,0) mask origin with a (-147,-94)
+mask cache offset. The linked drag moved the pixel cache too. Sampling
+the screen still uses canvas coordinates. White-default masks with flag
+1 retain full coverage outside the stored mask. The translated controls
+include both mask orders and the full edge, line, tone and color stack
+with all three boundary choices.
+
+For an unmasked ordinary raster with both inks and default thresholds,
+the preview controls cover all 31 nonempty combinations of boundary,
+line, circle screen and layer color at full and half opacity. Watercolor
+uses continuous gray even in monochrome. Standard watercolor with a
+screen converts after filtering RGB. Vivid watercolor and unscreened
+standard watercolor convert first. For a gray screen, quantize the ink
+word before applying alpha.
+
+At half opacity a plain line falls below the default monochrome alpha
+threshold, including when paired only with screen and optional color.
+A boundary instead keeps the line branch at full opacity for conversion
+and attenuates it during placement. A reflected monochrome border can
+therefore vanish while its line remains. For gray, the separated border
+repeats the opaque sample at a cache boundary. Place line and watercolor
+separately, so two fully covered samples at half opacity yield alpha 190.
+Screened combinations reflect opacity into density before multiplying
+the line over the result. Apply layer color separately to each branch.
+
+For masked gray and monochrome previews with both inks enabled, the
+measured single effects are the default white edge, line, circular tone
+and layer color. In monochrome image range the expanded underlay is
+binarized before the mask attenuates it and the original ink separately.
+A shifted mask over dark pixels checks the resulting intermediate RGB as
+well as alpha. In masked-image range the alpha threshold instead sees the
+masked input. The controls use full layer opacity and default thresholds.
+
+In masked-image range, a two-ink monochrome watercolor preview
+thresholds the mask independently. Keep the original source alpha at
+mask values 128 through 255. Below 128 set alpha to zero, clearing
+source RGB only at mask zero. The retained color at 1 through 127
+affects the minimum source weight of the standard blur. When screening
+the expanded watercolor, threshold the mask again at the new origin.
+The white edge paired with line extraction or a circular tone also
+uses this independent mask threshold before forming the envelope. In image range the mask
+remains fractional during placement. These checks cover a black-default
+feathered mask at full opacity and default preview thresholds.
 
 At 72 dpi, unmasked pixel tones with selectors 1, 2, 6, 7, 8 or 24 additionally
 support the 28 leaf blend modes. Tone generation, including reflected layer
@@ -594,8 +879,13 @@ The renderer then applies directional compass kernels and the measured running-m
 product, rounding after each enabled direction. Disabled directions skip that
 product. Widening multiplies shifted baseline values and rounds each product.
 Those baseline values are evaluated outside the cache against a white source
-halo. Processing uses the complete
-decoded cache before canvas cropping, including its edge and corner halo
+halo. For widened single blocks the top corner baselines can also receive
+directional responses from the opposite bottom corners. The model cycles
+rows 253–255, compares each right-side response with the local gradient,
+and caps the left-side partial product before each multiplication after
+the first vertical pass, leaving the directional minimum unchanged.
+The corner rule was measured with all directions enabled. Repeated native
+exports of a 512×256 ramp varied at the top and bottom edges. Processing uses the complete decoded cache before canvas cropping, including its edge and corner halo
 behavior. At width zero, cache axes no longer than 256 pixels use one work
 block; larger axes use 128-pixel blocks. Edge-halo corners remain white at
 those boundaries, while interior pixels retain real neighboring samples.
@@ -604,8 +894,12 @@ An independent RGBA matrix crosses all 16 direction subsets, detection amounts
 0/127/255 and black fill off/on. Separately saved fast, high and highest
 precision matrices have identical full-resolution pixels. Additional controls
 cover all 256 black-fill thresholds. This finite evidence does not establish
-native internal arithmetic or support widths above 5, more than eight nodes, variants,
-layer kinds, masks, clipping or combined effects; those states remain rejected.
+native internal arithmetic or support widths above 5 or more than eight nodes.
+For a normal raster with a mask at full opacity, the source range multiplies
+alpha by the mask before extraction, so black fill sees the modified matte.
+Posterization quantizes the resulting inverse alpha. In the other range,
+the mask scales only the completed output. Separate comparisons cover
+selected clipping stacks and combinations with other effects.
 
 One measured combined state enables line extraction and tone together on a
 72-dpi unmasked normal pixel layer at full opacity. Each branch reads the
@@ -652,6 +946,23 @@ quantization match this finite matrix within one per RGBA component. These
 stages are an empirical model, with alternate models also fitting the bound.
 Other contexts require the separate qualification below. This cache observation
 is not support for every material effect or reduction setting.
+
+For an unreduced full-canvas original with a missing derived pixel block,
+the standalone texture path can sample the owned original directly. It
+checks signed scales (absolute values 0.25–2), center, angle, rotation marker
+and ordered corners. Quarter turns require integer corners. The inverse mapping
+swaps and reverses axes around pixel centers before interpolation. Destination centers advance by a truncated
+fixed-point step. Bilinear weights use eight fractional bits per axis,
+with alpha-weighted RGB and truncated output coverage. At the boundary, upright enlargement
+extends the edge pixel while quarter-turn rotations use transparent samples
+for taps past the edge. Outside the quad transparent samples still contribute
+the white-matte adjustment. Oblique rotations allow fractional corners after checking all four against
+the pivot, angle and signed scales. At 50% and 25% the sampler reduces
+the source in one or two 2×2 stages with byte truncation at each stage.
+It anchors the inverse map at the first saved corner and rounds the forward
+axes at the chosen resolution to eight decimal places before inversion.
+This model matches [53 placement controls](layer-effects-status.md).
+Line extraction retains its separate identity and stencil requirements.
 
 A separate 32-condition Native matrix qualifies unreduced identity-frame image
 materials with a black-outside Gray8 mask, either clipping role with one plain
@@ -1280,9 +1591,13 @@ with odd denominators. Standalone leaf alpha is multiplied by opacity before
 the mask. Isolated-folder masks follow the same order. Clipping bases instead
 defer opacity until after masking and the clipped siblings; native opacity128
 and opacity255 paired probes preserve the full-opacity stack's RGB exactly.
-Measured pass-folder masks combine
-with group opacity using a distinct scale: mask255 is one, other mask bytes
-are divided by256 before the before/after group interpolation.
+On the measured EX pass-through folders, truncate the combined weight to
+Q15 as `(opacity * 128 * mask) / 255` before interpolating the before/after
+buffers. This supersedes the earlier byte-scale approximation. For example,
+at opacity 128 and mask 254, interpolating green at alpha 1 toward opaque
+blue yields (0, 0, 255, 127). A weight of 127/256 instead gives
+(0, 1, 254, 127). For an isolated folder with layer color only, a stored
+input-range flag does not move masking ahead of group opacity.
 A generic floating-point source-over substitution does not reproduce these
 calibration cases.
 
@@ -1302,3 +1617,26 @@ mode in a file and toggling only its parent can leave an obsolete compound
 cache; native child-mode changes and child visibility changes are checked
 against each other during acquisition. A saved setting alone does not prove
 that the exported PNG used that setting.
+
+## Rendering an individual visibility state
+
+Use the render feature with both examples to inspect IDs and render the same document without editing it.
+
+```powershell
+cargo run --release --features "render image" --example inspect_document -- drawing.clip
+cargo run --release --features "render image" --example export_canvas -- drawing.clip 1 saved.png --source-only --working-mib 2048
+cargo run --release --features "render image" --example export_canvas -- drawing.clip 1 print.png --source-only --omit-drafts --working-mib 2048
+cargo run --release --features "render image" --example export_canvas -- drawing.clip 1 outlines.png --source-only --omit-drafts --omit-text --working-mib 2048
+cargo run --release --features "render image" --example export_canvas -- drawing.clip 1 variant.png --source-only --comp 7 --show 42 --hide 43
+```
+
+Use the canvas, comp and layer IDs from inspection. Choose a new output path for each invocation.
+The work limit is in MiB and covers charged pixel buffers. High-resolution nested groups can require more than the default 1024 MiB.
+
+* `Database::layer_comps` follows the palette chain. It excludes the manager's internal last-state record.
+* `ClipFile::render_state` starts from saved visibility. An optional comp sets visibility and mask enablement by layer UUID. Layers absent from the snapshot keep their existing state. Explicit show/hide applies afterward. Showing a child still requires a visible parent. The optional export filter excludes draft subtrees with OutputAttribute 1.
+* Only participating layers are rendered and checked for unsupported effects. The existing render_canvas entry point still validates hidden layers. Structural validation applies to the whole document in both paths.
+* `RenderState::default()` disables derived rasters. Raster paint, raster masks and original material bitmaps are source data. Vector strokes, stream-line paths and glyphs are drawn from their editable records. The example loads installed fonts for state rendering. Check the font substitution field on the report. Unsupported source types can still fail.
+* Use `--omit-text` to diagnose editable text separately from the outline and fill of its balloon. Rasterized lettering stays visible. Compare the result with a matching text-disabled export. Use the full render for the final comparison.
+* Vertical text uses saved column extents to check punctuation compression and horizontal pairs. Ruby annotations use the UTF-16 parent range and the reading and font strings in tag 19. Font substitution can affect character outlines, spacing, and the border around text.
+* Affine image sampling, wide borders, stream fills, balloon joins and text layout remain experimental. An exported PNG alone does not establish pixel parity. Named comp decoding has synthetic coverage, and needs confirmation against a document with an actual named palette entry.

@@ -41,7 +41,7 @@ pub(super) fn prepare_gray(
         .collect()
 }
 
-fn luminance(red: u8, green: u8, blue: u8) -> u32 {
+pub(super) fn luminance(red: u8, green: u8, blue: u8) -> u32 {
     (298_912 * u32::from(red) + 586_611 * u32::from(green) + 114_478 * u32::from(blue)) / 1_000_000
 }
 
@@ -55,14 +55,20 @@ fn matte_gray(pixel: &[u8; 4]) -> u8 {
 pub(super) fn apply(image: &mut RasterImage, gray: &[u8], effect: LayerLineEffect) {
     let width = image.width() as usize;
     let height = image.height() as usize;
+    let extended = effect.width_adjustment_raw() != 0;
     let black_threshold = 255 - effect.black_fill_threshold_word_raw().to_be_bytes()[0];
     for (index, mut pixel) in image.rgba8_pixels_mut().unwrap().enumerate() {
         if pixel.a == 0 {
             continue;
         }
         let position = ((index % width) as i64, (index / width) as i64);
-        let extended = effect.width_adjustment_raw() != 0;
         let base = |x, y| {
+            // In a single 256-row work block, widening stops writing
+            // baselines before row 255. The source row still contributes
+            // to the gradient above it, and earlier taps can reach it.
+            if extended && height <= 256 && y >= 255 {
+                return 255;
+            }
             let level = sample(gray, (width, height), (x, y), (x, y), extended) as u8;
             if effect.black_fill_enabled_raw() == 1 && level < 255 && level <= black_threshold {
                 0
@@ -123,6 +129,52 @@ fn sample(
     i32::from(gray[y * size.0 + x])
 }
 
+fn directional_gradients(sample: impl Fn(i64, i64) -> i32) -> [i32; 4] {
+    let northwest = sample(-1, -1);
+    let north = sample(0, -1);
+    let northeast = sample(1, -1);
+    let west = sample(-1, 0);
+    let center = sample(0, 0);
+    let east = sample(1, 0);
+    let southwest = sample(-1, 1);
+    let south = sample(0, 1);
+    let southeast = sample(1, 1);
+    let horizontal = northwest + west + southwest - northeast - east - southeast;
+    let vertical = northwest + north + northeast - southwest - south - southeast;
+    [
+        horizontal + north + south - 2 * center,
+        vertical + west + east - 2 * center,
+        -horizontal + north + south - 2 * center,
+        -vertical + west + east - 2 * center,
+    ]
+}
+
+// Widening on a single work block can carry responses from the bottom
+// corners into the first two baseline rows (including the outside tap).
+// Keep the carried directional responses separate from the ordinary
+// source kernel so they cannot change neighboring pixels.
+fn corner_gradients(gray: &[u8], (width, height): (usize, usize), (x, y): (i64, i64)) -> [i32; 4] {
+    let read = |col: usize, row: usize| {
+        if col < width && row < height {
+            i32::from(gray[row * width + col])
+        } else {
+            255
+        }
+    };
+    // The final three source rows appear in cyclic order on the
+    // opposite side. Never wrap an ordinary in-bounds sample.
+    directional_gradients(|dx, dy| {
+        let col = x + dx;
+        if (0..256).contains(&col) {
+            return 255;
+        }
+        read(
+            col.rem_euclid(256) as usize,
+            253 + (y + dy).rem_euclid(3) as usize,
+        )
+    })
+}
+
 fn extract_value(
     gray: &[u8],
     size: (usize, usize),
@@ -132,23 +184,23 @@ fn extract_value(
     extended: bool,
 ) -> u32 {
     let (x, y) = position;
-    let northwest = sample(gray, size, (x - 1, y - 1), position, extended);
-    let north = sample(gray, size, (x, y - 1), position, extended);
-    let northeast = sample(gray, size, (x + 1, y - 1), position, extended);
-    let west = sample(gray, size, (x - 1, y), position, extended);
-    let center = sample(gray, size, (x, y), position, extended);
-    let east = sample(gray, size, (x + 1, y), position, extended);
-    let southwest = sample(gray, size, (x - 1, y + 1), position, extended);
-    let south = sample(gray, size, (x, y + 1), position, extended);
-    let southeast = sample(gray, size, (x + 1, y + 1), position, extended);
-    let horizontal = northwest + west + southwest - northeast - east - southeast;
-    let vertical = northwest + north + northeast - southwest - south - southeast;
-    let gradients = [
-        horizontal + north + south - 2 * center,
-        vertical + west + east - 2 * center,
-        -horizontal + north + south - 2 * center,
-        -vertical + west + east - 2 * center,
-    ];
+    let gradients =
+        directional_gradients(|dx, dy| sample(gray, size, (x + dx, y + dy), position, extended));
+    let carry = if extended
+        && size.0 <= 256
+        && size.1 <= 256
+        && (-1..=0).contains(&y)
+        && size.1 as i64 > 255 + y
+        && matches!(x, -1 | 0 | 255 | 256)
+    {
+        Some(corner_gradients(gray, size, position))
+    } else {
+        None
+    };
+    let shade = |gradient: i32| {
+        let level = gradient.clamp(0, 255) as u32;
+        if level <= detection { 255 } else { 255 - level }
+    };
     let mut minimum = 255;
     let mut value = 255;
     // Disabled directions do not participate. Each enabled direction also
@@ -157,13 +209,17 @@ fn extract_value(
         if directions[index] == 0 {
             continue;
         }
-        let gradient = gradients[index].clamp(0, 255) as u32;
-        let shade = if gradient <= detection {
-            255
-        } else {
-            255 - gradient
-        };
-        minimum = minimum.min(shade);
+        // On the right, the carried response competes with the
+        // current gradient. On the left it limits the accumulated product
+        // just before multiplication, starting with the second pass.
+        if let Some(carry) = &carry {
+            if x >= 255 {
+                minimum = minimum.min(shade(carry[index]));
+            } else if index != 1 {
+                value = value.min(shade(carry[index]));
+            }
+        }
+        minimum = minimum.min(shade(gradients[index]));
         value = (value * minimum + 127) / 255;
     }
     value
@@ -289,6 +345,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn widened_corner_carry_rotates_only_the_last_three_rows() {
+        let mut gray = vec![255; 256 * 256];
+        // A dark sample 45 levels below white yields 210. Its position
+        // determines how many remaining passes multiply that minimum.
+        let product = |passes| (0..passes).fold(255, |v, _| (v * 210 + 127) / 255);
+        for (row, passes) in [(252, 0), (253, 2), (254, 4), (255, 3)] {
+            gray[row * 256] = 210;
+            let level =
+                |x, y, extended| extract_value(&gray, (256, 256), (x, y), [1; 4], 15, extended);
+            assert_eq!(level(255, 0, true), product(passes));
+            assert_eq!(level(255, 0, false), 255);
+            assert_eq!(level(255, 1, true), 255);
+            assert_eq!(level(254, 0, true), 255);
+            gray[row * 256] = 255;
+        }
+    }
+
+    #[test]
+    fn widened_left_corner_caps_the_running_product() {
+        let mut gray = vec![255; 256 * 256];
+        for row in 253..256 {
+            gray[row * 256 + 255] = 220;
+        }
+        let level = |x, y| extract_value(&gray, (256, 256), (x, y), [1; 4], 15, true);
+        assert_eq!(level(0, 0), 255 - 3 * 35);
+        assert_eq!(level(-1, 0), 255 - 2 * 35);
+        assert_eq!(level(1, 0), 255);
+        assert_eq!(level(0, 1), 255);
+    }
+
+    #[test]
+    fn left_carry_does_not_replace_the_directional_minimum() {
+        let mut gray = vec![255; 256 * 256];
+        for y in 0..4 {
+            gray[y * 256..y * 256 + 4].fill(246);
+        }
+        for y in 253..256 {
+            gray[y * 256 + 255] = 233;
+        }
+        let base = |x, y| extract_value(&gray, (256, 256), (x, y), [1; 4], 15, true);
+        // The second pass limits the outer tap. At the origin the
+        // accumulated product is already darker than the final carry.
+        assert_eq!(base(0, 0), 163);
+        assert_eq!(base(-1, 0), 182);
+        assert_eq!(widen((0, 0), 1, base), 116);
+        assert_eq!(widen((0, 0), 5, base), 26);
+    }
+
+    #[test]
+    fn carried_gradient_caps_the_partial_product_before_the_last_multiply() {
+        let mut gray = vec![255; 256 * 256];
+        for y in 0..4 {
+            gray[y * 256..y * 256 + 4].fill(246);
+        }
+        for y in 253..256 {
+            gray[y * 256 + 254..y * 256 + 256].fill(220);
+        }
+        let base = |x, y| extract_value(&gray, (256, 256), (x, y), [1; 4], 15, true);
+        // Three passes with shade 228 give 182. The carried shade
+        // caps it at 150 before the fourth multiplication by 228.
+        assert_eq!(base(0, 0), 134);
+        assert_eq!(widen((0, 0), 1, base), 73);
+        assert_eq!(widen((0, 0), 5, base), 13);
     }
 
     #[test]

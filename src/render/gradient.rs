@@ -145,14 +145,7 @@ fn build_table(nodes: &[Node], mode: i32) -> [[u8; 3]; 256] {
         let weight = if let Some(curve) = &left.curve {
             curve.apply(parameter * 65_535.0) / 65_535.0
         } else {
-            // Implicit quadratic spline: (0,0), (.25,.1), (.75,.9), (1,1).
-            let low = parameter.min(1.0 - parameter);
-            let weight = low * (0.4 + 1.2 * low);
-            if parameter <= 0.5 {
-                weight
-            } else {
-                1.0 - weight
-            }
+            implicit_weight(parameter)
         };
         let convert = |color: [f64; 3]| match mode {
             2 => linear_to_oklab(color.map(srgb_to_linear)),
@@ -173,6 +166,17 @@ fn build_table(nodes: &[Node], mode: i32) -> [[u8; 3]; 256] {
         *output = color.map(|value| (value * 65_535.0 / 256.0).clamp(0.0, 255.0) as u8);
     }
     table
+}
+
+pub(super) fn implicit_weight(parameter: f64) -> f64 {
+    // Implicit quadratic spline: (0,0), (.25,.1), (.75,.9), (1,1).
+    let low = parameter.min(1.0 - parameter);
+    let weight = low * (0.4 + 1.2 * low);
+    if parameter <= 0.5 {
+        weight
+    } else {
+        1.0 - weight
+    }
 }
 
 fn stop_color(node: &Node) -> [u8; 3] {

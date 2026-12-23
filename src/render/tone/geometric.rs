@@ -2,7 +2,9 @@
 
 use super::{Point, density_words};
 
-pub(super) const MAX_POINTS: usize = 90;
+// The diagonal 600 dpi / 60 lpi screen has 98 points. Keep the
+// shape workspaces as large as the cell builder's output buffer.
+pub(super) const MAX_POINTS: usize = 128;
 
 pub(super) fn rectangular(
     points: &mut [Point],
@@ -45,7 +47,9 @@ pub(super) fn rectangular(
         ];
         order[index] = index;
     }
-    if shape == 4 {
+    // The 98-point diagonal print cell allocates each new pair of
+    // stripe edges in raster order, including left-to-right row ties.
+    if shape == 4 && (bx, by) != (7, 7) {
         // Lines assign equal-width candidates across the stripe, then along
         // it. Raster scan order changes which end receives a partial step.
         order[..points.len()].sort_unstable_by(|&a, &b| {

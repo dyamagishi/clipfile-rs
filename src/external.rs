@@ -307,6 +307,45 @@ impl<R: Read + Seek> ClipFile<R> {
         )
     }
 
+    // Full raster decoding needs the payloads as well as the block directory.
+    // Parse small objects from a bounded window, keeping absolute offsets.
+    #[cfg(feature = "raster")]
+    pub(crate) fn raster_blocks(
+        &mut self,
+        object: &ExternalObject,
+        window: u64,
+    ) -> Result<(BlockData, Vec<u8>)> {
+        let header = &object.header;
+        if header.body_size > window {
+            return Ok((self.read_block_data(object)?, Vec::new()));
+        }
+        let bytes = read_range(
+            &mut self.reader,
+            self.file_size,
+            header.body_offset,
+            header.body_size,
+        )?;
+        let mut local = header.clone();
+        local.body_offset = 0;
+        let mut data = parse_block_data(
+            &mut std::io::Cursor::new(&bytes),
+            &local,
+            self.limits.max_blocks_per_external(),
+        )
+        .map_err(|error| match error {
+            Error::InvalidBlockData { offset, reason } => {
+                block_error(header.body_offset + offset, reason)
+            }
+            other => other,
+        })?;
+        for block in &mut data.blocks {
+            if let Some(payload) = &mut block.payload {
+                payload.offset += header.body_offset;
+            }
+        }
+        Ok((data, bytes))
+    }
+
     /// Reads one compressed block payload after enforcing an allocation limit.
     pub fn read_block_payload(&mut self, payload: BlockPayload, limit: u64) -> Result<Vec<u8>> {
         if payload.compressed_size > limit {
@@ -510,16 +549,19 @@ fn read_block<R: Read + Seek>(
             "block extends beyond external body",
         ));
     }
-    let begin_chars = read_u32_be_bounded(reader, block_end)?;
-    if begin_chars != 19 {
+    // Read the fixed header together, stopping before any optional payload.
+    let header = read_array_bounded::<62, _>(reader, block_end)?;
+    if header[..4] != 19_u32.to_be_bytes() {
         return Err(block_error(block_start, "invalid begin-label length"));
     }
-    expect_bytes(reader, block_end, BLOCK_BEGIN, block_start)?;
-    let index = read_u32_be_bounded(reader, block_end)?;
+    if &header[4..42] != BLOCK_BEGIN {
+        return Err(block_error(block_start, "unexpected UTF-16BE marker"));
+    }
+    let index = u32::from_be_bytes(header[42..46].try_into().unwrap());
     let parameters = BlockParameters {
-        raw: read_array_bounded(reader, block_end)?,
+        raw: header[46..58].try_into().unwrap(),
     };
-    let present = read_u32_be_bounded(reader, block_end)?;
+    let present = u32::from_be_bytes(header[58..].try_into().unwrap());
     let payload = match present {
         0 => None,
         1 => {
@@ -555,11 +597,13 @@ fn read_block<R: Read + Seek>(
         }
         _ => return Err(block_error(block_start, "invalid data-present flag")),
     };
-    let end_chars = read_u32_be_bounded(reader, block_end)?;
-    if end_chars != 17 {
+    let footer = read_array_bounded::<38, _>(reader, block_end)?;
+    if footer[..4] != 17_u32.to_be_bytes() {
         return Err(block_error(block_start, "invalid end-label length"));
     }
-    expect_bytes(reader, block_end, BLOCK_END, block_start)?;
+    if &footer[4..] != BLOCK_END {
+        return Err(block_error(block_start, "unexpected UTF-16BE marker"));
+    }
     if reader.stream_position()? != block_end {
         return Err(block_error(
             block_start,
@@ -602,8 +646,20 @@ fn read_trailer_values<R: Read + Seek>(
             value: block_count as u64,
             limit: block_count as u64,
         })?;
-    for _ in 0..block_count {
-        values.push(read_u32_be_bounded(reader, end)?);
+    let mut buf = [0; 4096];
+    while values.len() < block_count {
+        let len = (block_count - values.len()).min(buf.len() / 4) * 4;
+        let pos = reader.stream_position()?;
+        ensure_available(pos, len as u64, end, pos)?;
+        reader.read_exact(&mut buf[..len])?;
+        values.extend(
+            buf[..len]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_be_bytes),
+        );
     }
     Ok(values)
 }
@@ -655,7 +711,7 @@ fn block_error(offset: u64, reason: &'static str) -> Error {
     Error::InvalidBlockData { offset, reason }
 }
 
-fn read_range<R: Read + Seek>(
+pub(crate) fn read_range<R: Read + Seek>(
     reader: &mut R,
     file_size: u64,
     offset: u64,

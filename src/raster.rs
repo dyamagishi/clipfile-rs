@@ -1203,6 +1203,12 @@ impl RasterImage {
         }
     }
 
+    #[cfg(feature = "render")]
+    pub(crate) fn rgba_samples_mut(&mut self) -> &mut [[u8; 4]] {
+        assert_eq!(self.format, PixelFormat::Rgba8);
+        self.pixels.as_chunks_mut::<4>().0
+    }
+
     /// Typed mutable RGBA8 pixels, or `None` for another format.
     ///
     /// Each yielded proxy exposes `r`, `g`, `b`, and `a` fields and writes
@@ -3198,6 +3204,15 @@ impl<R: Read + Seek> ClipFile<R> {
     }
 }
 
+struct RasterBlocks {
+    offset: u64,
+    blocks: crate::BlockData,
+    body: Vec<u8>,
+    window: u64,
+}
+
+type TileSink<'a> = dyn Fn(&DecodedTile) -> Result<()> + Sync + 'a;
+
 impl<R: Read + Seek> ClipFile<R> {
     /// Decompresses one present block under the configured size limit.
     pub fn decode_tile(&mut self, block: &Block) -> Result<Option<DecodedTile>> {
@@ -3205,31 +3220,8 @@ impl<R: Read + Seek> ClipFile<R> {
             return Ok(None);
         };
         let parameters = block.parameters();
-        let expected = if parameters.channel_count() == 0 && parameters.reserved() != 0 {
-            // Packed blocks use the second field for the decompressed byte count.
-            let plane_bytes = packed_plane_bytes(parameters);
-            let stored_bytes = u64::from(parameters.reserved());
-            if stored_bytes != plane_bytes && stored_bytes != plane_bytes * 2 {
-                return invalid_raster(format!(
-                    "tile {} has an invalid packed size",
-                    block.index()
-                ));
-            }
-            stored_bytes
-        } else {
-            u64::from(parameters.channel_count())
-                .checked_mul(u64::from(parameters.width()))
-                .and_then(|value| value.checked_mul(u64::from(parameters.height())))
-                .ok_or(Error::OffsetOverflow)?
-        };
         let limit = self.limits.max_decompressed_block_size();
-        if expected > limit {
-            return Err(Error::LimitExceeded {
-                resource: "decompressed block size",
-                value: expected,
-                limit,
-            });
-        }
+        let expected = tile_size(block, limit)?;
         let bytes = decode_zlib_range(
             &mut self.reader,
             self.file_size,
@@ -3251,7 +3243,12 @@ impl<R: Read + Seek> ClipFile<R> {
         database: &Database,
         source: &RasterSource,
     ) -> Result<RasterImage> {
-        self.decode_offscreen(database, source.attributes(), source.external_identifier())
+        self.decode_offscreen(
+            database,
+            source.attributes(),
+            source.external_identifier(),
+            None,
+        )
     }
 
     #[cfg(feature = "render")]
@@ -3309,7 +3306,7 @@ impl<R: Read + Seek> ClipFile<R> {
                 limit: max_working_bytes,
             });
         }
-        let image = self.decode_offscreen(database, &attributes, Some(&identifier))?;
+        let image = self.decode_offscreen(database, &attributes, Some(&identifier), None)?;
         let pixel_size = image.format().bytes_per_pixel() as usize;
         let has_ink = image
             .pixels()
@@ -3318,12 +3315,99 @@ impl<R: Read + Seek> ClipFile<R> {
         Ok((image.data_state() == RasterDataState::Present && has_ink).then_some(image))
     }
 
+    /// For local composition only. Missing tiles have zero coverage and
+    /// cannot affect neighboring pixels in this path.
+    #[cfg(feature = "render")]
+    pub(crate) fn decode_sparse_leaf(
+        &mut self,
+        database: &Database,
+        source: &RasterSource,
+    ) -> Result<(RasterImage, (u32, u32))> {
+        let mut offset = (0, 0);
+        let image = self.decode_offscreen(
+            database,
+            source.attributes(),
+            source.external_identifier(),
+            Some(&mut offset),
+        )?;
+        Ok((image, offset))
+    }
+
     fn decode_offscreen(
         &mut self,
         database: &Database,
         attributes: &OffscreenAttributes,
         external_identifier: Option<&[u8]>,
+        crop: Option<&mut (u32, u32)>,
     ) -> Result<RasterImage> {
+        let format = self.validate_offscreen(attributes)?;
+        let fill = if attributes.default_fill() == 0 {
+            0
+        } else {
+            u8::MAX
+        };
+        let blank = |width: u32, height: u32| -> Result<RasterImage> {
+            let allocation = u64::from(width) * u64::from(height) * format.bytes_per_pixel();
+            Ok(RasterImage {
+                width,
+                height,
+                format,
+                state: RasterDataState::MissingReference,
+                pixels: vec![fill; usize::try_from(allocation).map_err(|_| Error::OffsetOverflow)?],
+            })
+        };
+        let Some(data) = self.offscreen_blocks(database, attributes, external_identifier)? else {
+            let mut image = blank(attributes.bitmap_width(), attributes.bitmap_height())?;
+            if external_identifier.is_some() {
+                image.state = RasterDataState::MissingExternalChunk;
+            }
+            return Ok(image);
+        };
+        let blocks = &data.blocks;
+        let expected_blocks = blocks.blocks().len() as u64;
+        let (mut width, mut height) = (attributes.bitmap_width(), attributes.bitmap_height());
+        let (bw, bh) = (
+            attributes.packing().block_width(),
+            attributes.packing().block_height(),
+        );
+        let mut origin = (0, 0);
+        if let Some(offset) = crop
+            && fill == 0
+            && attributes.block_grid_width() == width.div_ceil(bw)
+            && attributes.block_grid_height() == height.div_ceil(bh)
+        {
+            let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+            for block in blocks.blocks() {
+                if block.payload().is_none() || u64::from(block.index()) >= expected_blocks {
+                    continue;
+                }
+                let x = block.index() % attributes.block_grid_width() * bw;
+                let y = block.index() / attributes.block_grid_width() * bh;
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x.saturating_add(bw).min(width));
+                bottom = bottom.max(y.saturating_add(bh).min(height));
+            }
+            if right > left && bottom > top {
+                origin = (left, top);
+                width = right - left;
+                height = bottom - top;
+            } else {
+                width = 1;
+                height = 1;
+            }
+            *offset = origin;
+        }
+        let mut image = blank(width, height)?;
+        let target = std::sync::Mutex::new(&mut image);
+        self.visit_tiles(&data, &|tile| {
+            copy_tile_at(&mut target.lock().unwrap(), attributes, tile, origin)
+        })?;
+        image.state = RasterDataState::Present;
+        Ok(image)
+    }
+
+    fn validate_offscreen(&self, attributes: &OffscreenAttributes) -> Result<PixelFormat> {
         validate_dimensions(attributes, self.limits.max_canvas_dimension())?;
         let format = pixel_format(attributes.packing())?;
         let allocation = u64::from(attributes.bitmap_width())
@@ -3338,24 +3422,20 @@ impl<R: Read + Seek> ClipFile<R> {
                 limit: allocation_limit,
             });
         }
-        let fill = if attributes.default_fill() == 0 {
-            0
-        } else {
-            u8::MAX
-        };
-        let mut image = RasterImage {
-            width: attributes.bitmap_width(),
-            height: attributes.bitmap_height(),
-            format,
-            state: RasterDataState::MissingReference,
-            pixels: vec![fill; usize::try_from(allocation).map_err(|_| Error::OffsetOverflow)?],
-        };
+        Ok(format)
+    }
+
+    fn offscreen_blocks(
+        &mut self,
+        database: &Database,
+        attributes: &OffscreenAttributes,
+        external_identifier: Option<&[u8]>,
+    ) -> Result<Option<RasterBlocks>> {
         let Some(identifier) = external_identifier else {
-            return Ok(image);
+            return Ok(None);
         };
         let Some(record) = database.external_chunk(identifier)? else {
-            image.state = RasterDataState::MissingExternalChunk;
-            return Ok(image);
+            return Ok(None);
         };
         let chunk = self.chunk_at_offset(record.offset())?;
         if chunk.kind() != ChunkKind::External {
@@ -3374,7 +3454,8 @@ impl<R: Read + Seek> ClipFile<R> {
                 reason: "Offscreen.BlockData does not refer to block data".to_owned(),
             });
         }
-        let blocks = self.read_block_data(&object)?;
+        let window = (8 * 1024 * 1024).min(self.limits.max_raster_bytes());
+        let (blocks, body) = self.raster_blocks(&object, window)?;
         let expected_blocks = u64::from(attributes.block_grid_width())
             .checked_mul(u64::from(attributes.block_grid_height()))
             .ok_or(Error::OffsetOverflow)?;
@@ -3400,12 +3481,118 @@ impl<R: Read + Seek> ClipFile<R> {
                 });
             }
             *slot = true;
-            if let Some(tile) = self.decode_tile(block)? {
-                copy_tile(&mut image, attributes, &tile)?;
-            }
         }
-        image.state = RasterDataState::Present;
-        Ok(image)
+        Ok(Some(RasterBlocks {
+            offset: object.header().body_offset(),
+            blocks,
+            body,
+            window,
+        }))
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn visit_alpha_tiles(
+        &mut self,
+        database: &Database,
+        source: &RasterSource,
+        sink: &TileSink<'_>,
+    ) -> Result<bool> {
+        let attr = source.attributes();
+        let channels = match self.validate_offscreen(attr)? {
+            PixelFormat::Rgba8 => 5,
+            PixelFormat::GrayAlpha8 if attr.packing().is_monochrome() => 0,
+            PixelFormat::GrayAlpha8 => 2,
+            PixelFormat::Gray8 => return Ok(false),
+        };
+        if attr.packing().block_width() != 256
+            || attr.packing().block_height() != 256
+            || attr.default_fill() != 0
+            || attr.block_grid_width() != attr.bitmap_width().div_ceil(256)
+            || attr.block_grid_height() != attr.bitmap_height().div_ceil(256)
+        {
+            return Ok(false);
+        }
+        let Some(data) = self.offscreen_blocks(database, attr, source.external_identifier())?
+        else {
+            return Ok(false);
+        };
+        self.visit_tiles(&data, &|tile| {
+            let params = tile.parameters();
+            if params.width() != 256
+                || params.height() != 256
+                || params.channel_count() != channels
+                || (channels == 0 && params.reserved() != 16384)
+            {
+                return invalid_raster(format!(
+                    "tile {} parameters do not match Offscreen.Attribute",
+                    tile.index()
+                ));
+            }
+            sink(tile)
+        })?;
+        Ok(true)
+    }
+
+    fn visit_tiles(&mut self, data: &RasterBlocks, sink: &TileSink<'_>) -> Result<()> {
+        let RasterBlocks {
+            offset,
+            blocks,
+            body,
+            window,
+        } = data;
+        let window = *window;
+        let mut pending = blocks.blocks();
+        while let Some((first, rest)) = pending.split_first() {
+            let Some(payload) = first.payload() else {
+                pending = rest;
+                continue;
+            };
+            if payload.compressed_size() > window {
+                if let Some(tile) = self.decode_tile(first)? {
+                    sink(&tile)?;
+                }
+                pending = rest;
+                continue;
+            }
+            // Payloads are in stream order, independent of their grid indices.
+            let start = payload.offset();
+            let mut end = start + payload.compressed_size();
+            let mut count = 1;
+            for block in rest {
+                if let Some(p) = block.payload() {
+                    let next = p.offset() + p.compressed_size();
+                    if next - start > window {
+                        break;
+                    }
+                    end = next;
+                }
+                count += 1;
+            }
+            let (batch, tail) = pending.split_at(count);
+            let owned;
+            let input = if body.is_empty() {
+                owned = crate::external::read_range(
+                    &mut self.reader,
+                    self.file_size,
+                    start,
+                    end - start,
+                )?;
+                &owned[..]
+            } else {
+                let offset = (start - *offset) as usize;
+                &body[offset..offset + (end - start) as usize]
+            };
+            let limit = self.limits.max_decompressed_block_size();
+            // Retry only exceptional tiles through the streaming decoder.
+            // A compositing sink must never visit a valid tile twice.
+            for index in decode_window(batch, start, input, limit, sink)? {
+                if let Some(tile) = self.decode_tile(&batch[index])? {
+                    sink(&tile)?;
+                }
+            }
+            pending = tail;
+        }
+        Ok(())
     }
 }
 
@@ -3619,10 +3806,145 @@ fn validate_dimensions(attributes: &OffscreenAttributes, limit: u32) -> Result<(
     Ok(())
 }
 
+fn tile_size(block: &Block, limit: u64) -> Result<u64> {
+    let parameters = block.parameters();
+    let expected = if parameters.channel_count() == 0 && parameters.reserved() != 0 {
+        // Packed blocks use the second field for the decompressed byte count.
+        let plane_bytes = packed_plane_bytes(parameters);
+        let stored_bytes = u64::from(parameters.reserved());
+        if stored_bytes != plane_bytes && stored_bytes != plane_bytes * 2 {
+            return invalid_raster(format!("tile {} has an invalid packed size", block.index()));
+        }
+        stored_bytes
+    } else {
+        u64::from(parameters.channel_count())
+            .checked_mul(u64::from(parameters.width()))
+            .and_then(|value| value.checked_mul(u64::from(parameters.height())))
+            .ok_or(Error::OffsetOverflow)?
+    };
+
+    if expected > limit {
+        return Err(Error::LimitExceeded {
+            resource: "decompressed block size",
+            value: expected,
+            limit,
+        });
+    }
+    Ok(expected)
+}
+
+// Share a bounded pool across layers and concurrent renders without
+// changing the application's global Rayon configuration. A failed worker
+// allocation leaves both decoding and compositing available serially.
+pub(crate) fn pixel_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism().ok()?.get().min(8);
+        if count < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+// Independent zlib streams share a bounded input window. Record only
+// tiles requiring the streaming fallback, in their original file order.
+fn decode_window(
+    blocks: &[Block],
+    start: u64,
+    input: &[u8],
+    limit: u64,
+    sink: &TileSink<'_>,
+) -> Result<Vec<usize>> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let present = blocks.iter().filter(|b| b.payload().is_some()).count();
+    let pool = if present >= 16 { pixel_pool() } else { None };
+    let threads = pool.map_or(1, |pool| pool.current_num_threads().min(present / 8));
+
+    let error = std::sync::OnceLock::new();
+    let next = AtomicUsize::new(0);
+    let failed = Mutex::new(Vec::new());
+    let work = || {
+        let mut decoder = flate2::Decompress::new(true);
+        let mut tile = DecodedTile {
+            index: 0,
+            parameters: blocks[0].parameters(),
+            bytes: Vec::new(),
+        };
+        loop {
+            let task = next.fetch_add(1, Ordering::Relaxed);
+            if task >= blocks.len() {
+                break;
+            }
+            // Neighboring tiles usually share a destination row lock. Interleave
+            // equal ranges, including the short final round, to spread writes.
+            let lane = task % threads;
+            let i =
+                lane * (blocks.len() / threads) + lane.min(blocks.len() % threads) + task / threads;
+            let block = &blocks[i];
+            let Some(payload) = block.payload() else {
+                continue;
+            };
+            let Ok(size) = tile_size(block, limit.min(5 * 256 * 256)) else {
+                failed.lock().unwrap().push(i);
+                continue;
+            };
+            let offset = (payload.offset() - start) as usize;
+            let data = &input[offset..offset + payload.compressed_size() as usize];
+            tile.index = block.index();
+            tile.parameters = block.parameters();
+            tile.bytes.resize(size as usize, 0);
+            decoder.reset(true);
+            if !matches!(
+                decoder.decompress(data, &mut tile.bytes, flate2::FlushDecompress::Finish),
+                Ok(flate2::Status::StreamEnd)
+            ) || decoder.total_out() != size
+            {
+                failed.lock().unwrap().push(i);
+            } else if let Err(e) = sink(&tile) {
+                let _ = error.set(e);
+                break;
+            }
+        }
+    };
+    if let Some(pool) = pool {
+        pool.scope(|scope| {
+            for _ in 1..threads {
+                scope.spawn(|_| work());
+            }
+            work();
+        });
+    } else {
+        work();
+    }
+    let mut retries = failed.into_inner().unwrap();
+    retries.sort_unstable();
+    if let Some(e) = error.into_inner() {
+        return Err(e);
+    }
+    Ok(retries)
+}
+
 fn copy_tile(
     image: &mut RasterImage,
     attributes: &OffscreenAttributes,
     tile: &DecodedTile,
+) -> Result<()> {
+    copy_tile_at(image, attributes, tile, (0, 0))
+}
+
+fn copy_tile_at(
+    image: &mut RasterImage,
+    attributes: &OffscreenAttributes,
+    tile: &DecodedTile,
+    offset: (u32, u32),
 ) -> Result<()> {
     let packing = attributes.packing();
     let parameters = tile.parameters();
@@ -3653,74 +3975,84 @@ fn copy_tile(
     let tile_y = tile.index() / grid_width;
     let origin_x = tile_x
         .checked_mul(parameters.width())
+        .and_then(|v| v.checked_sub(offset.0))
         .ok_or(Error::OffsetOverflow)?;
     let origin_y = tile_y
         .checked_mul(parameters.height())
+        .and_then(|v| v.checked_sub(offset.1))
         .ok_or(Error::OffsetOverflow)?;
     let copy_width = parameters.width().min(image.width.saturating_sub(origin_x));
     let copy_height = parameters
         .height()
         .min(image.height.saturating_sub(origin_y));
-    let tile_area = u64::from(parameters.width())
-        .checked_mul(u64::from(parameters.height()))
+    if copy_width == 0 || copy_height == 0 {
+        return Ok(());
+    }
+    // Validate both planes once so the inner loops only interleave complete rows.
+    let stride = if packed {
+        parameters.width().div_ceil(8)
+    } else {
+        parameters.width()
+    } as usize;
+    let area = stride
+        .checked_mul(parameters.height() as usize)
         .ok_or(Error::OffsetOverflow)?;
-    for y in 0..copy_height {
-        for x in 0..copy_width {
-            let target_pixel = u64::from(origin_y + y)
-                .checked_mul(u64::from(image.width))
-                .and_then(|value| value.checked_add(u64::from(origin_x + x)))
-                .ok_or(Error::OffsetOverflow)?;
-            if packed {
-                let offset =
-                    u64::from(y) * u64::from(parameters.width().div_ceil(8)) + u64::from(x / 8);
-                let bit = 0x80 >> (x % 8);
-                let alpha = u8::from(byte_at(&tile.bytes, offset)? & bit != 0) * u8::MAX;
-                let target = usize::try_from(target_pixel * u64::from(channels))
-                    .map_err(|_| Error::OffsetOverflow)?;
-                if channels == 1 {
-                    image.pixels[target] = alpha;
-                } else {
-                    let value = byte_at(&tile.bytes, packed_plane_bytes + offset)?;
-                    image.pixels[target] = u8::from(value & bit != 0) * u8::MAX;
-                    image.pixels[target + 1] = alpha;
+    let required = area
+        .checked_mul(channels as usize)
+        .ok_or(Error::OffsetOverflow)?;
+    if tile.bytes.len() < required {
+        return invalid_raster("decoded tile is shorter than its channel layout".to_owned());
+    }
+    let (first, color) = tile.bytes.split_at(area);
+    let width = copy_width as usize;
+    let bpp = image.format.bytes_per_pixel() as usize;
+    for y in 0..copy_height as usize {
+        let start = ((origin_y as usize + y) * image.width as usize + origin_x as usize) * bpp;
+        let dst = &mut image.pixels[start..start + width * bpp];
+        let pos = y * stride;
+        if packed {
+            // Both planes are MSB first and each row is byte padded.
+            if bpp == 1 {
+                for (chunk, &bits) in dst.chunks_mut(8).zip(&first[pos..]) {
+                    for (x, sample) in chunk.iter_mut().enumerate() {
+                        *sample = u8::from(bits & (0x80 >> x) != 0) * 255;
+                    }
                 }
-                continue;
+            } else {
+                for (i, chunk) in dst.as_chunks_mut::<2>().0.chunks_mut(8).enumerate() {
+                    let (a, g) = (first[pos + i], color[pos + i]);
+                    for (x, pixel) in chunk.iter_mut().enumerate() {
+                        let bit = 0x80 >> x;
+                        *pixel = [u8::from(g & bit != 0) * 255, u8::from(a & bit != 0) * 255];
+                    }
+                }
             }
-            let source_pixel = u64::from(y)
-                .checked_mul(u64::from(parameters.width()))
-                .and_then(|value| value.checked_add(u64::from(x)))
-                .ok_or(Error::OffsetOverflow)?;
-            match image.format {
-                PixelFormat::Rgba8 => {
-                    let alpha = byte_at(&tile.bytes, source_pixel)?;
-                    let buffer = tile_area
-                        .checked_add(source_pixel.checked_mul(4).ok_or(Error::OffsetOverflow)?)
-                        .ok_or(Error::OffsetOverflow)?;
-                    let target = target_pixel.checked_mul(4).ok_or(Error::OffsetOverflow)?;
-                    let target = usize::try_from(target).map_err(|_| Error::OffsetOverflow)?;
-                    image.pixels[target] = byte_at(&tile.bytes, buffer + 2)?;
-                    image.pixels[target + 1] = byte_at(&tile.bytes, buffer + 1)?;
-                    image.pixels[target + 2] = byte_at(&tile.bytes, buffer)?;
-                    image.pixels[target + 3] = alpha;
+            continue;
+        }
+        let row = &first[pos..pos + width];
+        match image.format {
+            PixelFormat::Rgba8 => {
+                let bgra = &color[pos * 4..(pos + width) * 4];
+                for ((out, &[b, g, r, _]), &a) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(bgra.as_chunks::<4>().0)
+                    .zip(row)
+                {
+                    *out = [r, g, b, a];
                 }
-                PixelFormat::Gray8 => {
-                    let target =
-                        usize::try_from(target_pixel).map_err(|_| Error::OffsetOverflow)?;
-                    image.pixels[target] = byte_at(&tile.bytes, source_pixel)?;
-                }
-                PixelFormat::GrayAlpha8 => {
-                    let alpha = byte_at(&tile.bytes, source_pixel)?;
-                    let value = byte_at(
-                        &tile.bytes,
-                        tile_area
-                            .checked_add(source_pixel)
-                            .ok_or(Error::OffsetOverflow)?,
-                    )?;
-                    let target =
-                        usize::try_from(target_pixel.checked_mul(2).ok_or(Error::OffsetOverflow)?)
-                            .map_err(|_| Error::OffsetOverflow)?;
-                    image.pixels[target] = value;
-                    image.pixels[target + 1] = alpha;
+            }
+            PixelFormat::Gray8 => dst.copy_from_slice(row),
+            PixelFormat::GrayAlpha8 => {
+                for ((out, &v), &a) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(&color[pos..pos + width])
+                    .zip(row)
+                {
+                    *out = [v, a];
                 }
             }
         }
@@ -3730,15 +4062,6 @@ fn copy_tile(
 
 fn packed_plane_bytes(parameters: BlockParameters) -> u64 {
     u64::from(parameters.width().div_ceil(8)) * u64::from(parameters.height())
-}
-
-fn byte_at(bytes: &[u8], offset: u64) -> Result<u8> {
-    bytes
-        .get(usize::try_from(offset).map_err(|_| Error::OffsetOverflow)?)
-        .copied()
-        .ok_or_else(|| Error::InvalidRaster {
-            reason: "decoded tile is shorter than its channel layout".to_owned(),
-        })
 }
 
 fn decode_zlib_range<R: Read + Seek>(

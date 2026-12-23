@@ -569,6 +569,28 @@ pub struct Document {
 }
 
 impl Document {
+    #[cfg(feature = "render")]
+    pub(crate) fn override_visibility(
+        &mut self,
+        canvas: i64,
+        changes: &std::collections::BTreeMap<i64, (bool, Option<bool>)>,
+    ) -> Result<()> {
+        let mut applied = 0;
+        for layer in self.layers.iter_mut().filter(|l| l.canvas_id() == canvas) {
+            if let Some(&(visible, mask)) = changes.get(&layer.id()) {
+                layer.visibility_flags = (layer.visibility_flags & !1) | i64::from(visible);
+                if let Some(mask) = mask {
+                    layer.visibility_flags = (layer.visibility_flags & !2) | (i64::from(mask) << 1);
+                }
+                applied += 1;
+            }
+        }
+        if applied != changes.len() {
+            return invalid_document("visibility override outside canvas".into());
+        }
+        Ok(())
+    }
+
     /// Loads and validates the model using caller-provided safety limits.
     pub fn load(database: &Database, limits: Limits) -> Result<Self> {
         let project = read_project(database)?;

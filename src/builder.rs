@@ -639,6 +639,54 @@ fn attributes(width: u32, height: u32, sizes: &[u32]) -> Vec<u8> {
     bytes
 }
 
+/// Build one synthetic Gray8 tile for render tests. No document template.
+#[cfg(all(test, feature = "render"))]
+pub(crate) fn test_mask_tile(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    white: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    assert!((1..=256).contains(&width) && (1..=256).contains(&height));
+    assert_eq!(pixels.len(), (width * height) as usize);
+    let mut tile = vec![if white { 255 } else { 0 }; 256 * 256];
+    for (row, data) in tile
+        .as_chunks_mut::<256>()
+        .0
+        .iter_mut()
+        .zip(pixels.chunks_exact(width as usize))
+    {
+        row[..data.len()].copy_from_slice(data);
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&tile).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let mut block = named("BlockDataBeginChunk", &[0, 65536, 256, 256, 1]);
+    let size = compressed.len() as u32;
+    push_u32(&mut block, size + 4);
+    block.extend_from_slice(&size.to_le_bytes());
+    block.extend_from_slice(&compressed);
+    block.extend(named("BlockDataEndChunk", &[]));
+    let record_size = block.len() as u32 + 4;
+    let mut body = record_size.to_be_bytes().to_vec();
+    body.extend(block);
+    body.extend(named("BlockStatus", &[12, 1, 4, 1]));
+    body.extend(named(
+        "BlockCheckSum",
+        &[12, 1, 4, csp_block_checksum(&compressed).unwrap()],
+    ));
+    let mut attr = attributes(width, height, &[record_size]);
+    // Replace RGBA packing with a single 8-bit alpha plane.
+    let start = 16 + named("Parameter", &[width, height, 1, 1]).len();
+    let packing = [1_u32, 1, 0, 1, 0, 0, 0, 1, 8 << 5, 0, 256, 256, 8, 8, 0, 0];
+    for (slot, word) in attr[start..].as_chunks_mut::<4>().0.iter_mut().zip(packing) {
+        slot.copy_from_slice(&word.to_be_bytes());
+    }
+    let fill = start + packing.len() * 4 + named("InitColor", &[20]).len();
+    attr[fill..fill + 4].copy_from_slice(&u32::from(white).to_be_bytes());
+    (body, attr)
+}
+
 fn encode_image(
     image: &RgbaImage,
     allow_empty: bool,

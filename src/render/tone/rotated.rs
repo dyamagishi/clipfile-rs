@@ -5,7 +5,8 @@ use crate::{LayerToneEffect, RasterImage};
 use super::geometric::{self, MAX_POINTS as POINTS};
 use super::{Point, converted_words, density_words, outline};
 
-const SIDE: usize = 28;
+// At 600 dpi / 60 lpi the projected components can sum to 15.
+const SIDE: usize = 30;
 const PIXELS: usize = SIDE * SIDE;
 
 struct Screen {
@@ -74,7 +75,9 @@ fn cell(bx: i32, by: i32, shape: u32) -> ([Point; POINTS], [[i32; 2]; POINTS], u
             let q = f64::from(y) - cy;
             // Fused slope tests preserve the raster's periodic border points.
             // Counting mathematical area instead changes density and dither.
-            let inside = if by == 0 {
+            let inside = if bx == 0 {
+                (-by..0).contains(&x)
+            } else if by == 0 {
                 (0..bx).contains(&x)
             } else {
                 q >= rising.mul_add(p + cx, -cy)
@@ -126,12 +129,7 @@ fn cell(bx: i32, by: i32, shape: u32) -> ([Point; POINTS], [[i32; 2]; POINTS], u
 
 impl Screen {
     fn build(resolution: f64, frequency: f64, angle: u32, shape: u32) -> Self {
-        // Keep the fractional pitch until the rotated basis is rounded.
-        let pitch = (resolution / frequency).max(3.0);
-        let radians = f64::from(angle) * std::f64::consts::PI / 180.0;
-        let (sin, cos) = radians.sin_cos();
-        let bx = (pitch * cos + 0.5) as i32;
-        let by = (pitch * sin + 0.5) as i32;
+        let (bx, by) = super::projected_basis((resolution / frequency).max(3.0), angle);
         let area = bx * bx + by * by;
         let side = if area > 36 {
             2
@@ -218,11 +216,15 @@ impl Screen {
         let x = tile_x.rem_euclid(self.period) * 256 - i64::from(position[0]);
         let y = tile_y.rem_euclid(self.period) * 256 - i64::from(position[1]);
         let (bx, by) = (i64::from(self.bx), i64::from(self.by));
+
         let area = bx * bx + by * by;
         let cu = (bx * x + by * y).div_euclid(area);
         let cv = (-by * x + bx * y).div_euclid(area);
         let x = (x - cu * bx + cv * by) as i32;
         let y = (y - cu * by - cv * bx) as i32;
+        // A near-vertical projected vector retains its rotated dither.
+        // Its horizontal interval is [-by, 0), including at the origin.
+        let x = if bx == 0 && x == 0 { -self.by } else { x };
         let index = self.index(x, y).unwrap();
         debug_assert!(self.values[index] >= 0);
         index
@@ -299,6 +301,67 @@ mod tests {
                     }
                     for x in [i64::MIN / 256, -1, 0, 1, i64::MAX / 256] {
                         assert!(screen.values[screen.initial(x, x, [0; 2])] >= 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_print_stripes_interleave_edges_in_scan_order() {
+        let (points, coords, count) = cell(7, 7, 4);
+        let density = |xy| {
+            let index = coords[..count].iter().position(|&p| p == xy).unwrap();
+            points[index].word
+        };
+        // First pair of edges at y - x = 6 and 8 around the center line.
+        // On the second row the left edge precedes the right edge.
+        assert!(density([-3, 3]) < density([-4, 4]));
+        assert!(density([-4, 4]) < density([-2, 4]));
+        assert!(density([-2, 4]) < density([-3, 5]));
+    }
+
+    #[test]
+    fn diagonal_print_shapes_cover_four_cells_per_screen() {
+        // 600 dpi / 60 lpi projected onto the diagonal rounds to (7,7).
+        // The two-by-two ordered dither spans a 28 pixel axis period.
+        for shape in (2..=6).chain(8..=24) {
+            let screen = Screen::build(600., 60., 45, shape);
+            assert_eq!(screen.period, 28);
+            let values = screen
+                .values
+                .into_iter()
+                .filter(|&v| v >= 0)
+                .collect::<Vec<_>>();
+            assert_eq!(values.len(), 4 * (7 * 7 + 7 * 7));
+            assert!(values.iter().all(|&v| v <= 4096));
+            for (i, &v) in screen.values.iter().enumerate() {
+                if v < 0 {
+                    continue;
+                }
+                for next in [&screen.right, &screen.down] {
+                    let end = (0..screen.period).fold(i, |j, _| next[j]);
+                    assert_eq!(end, i, "shape {shape}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn circular_rotations_keep_tile_starts_and_neighbors_painted() {
+        for dpi in [72., 600.] {
+            for angle in 0..90 {
+                let screen = Screen::build(dpi, 60., angle, 1);
+                for i in 0..screen.values.len() {
+                    if screen.values[i] >= 0 {
+                        assert!(screen.values[screen.right[i]] >= 0);
+                        assert!(screen.values[screen.down[i]] >= 0);
+                    }
+                }
+                for x in 0..screen.period {
+                    for y in 0..screen.period {
+                        screen.initial(x, y, [0; 2]);
+                        screen.initial(0, 0, [x as i32, y as i32]);
                     }
                 }
             }

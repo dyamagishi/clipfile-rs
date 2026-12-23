@@ -26,6 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         document.layers().len()
     );
 
+    #[cfg(feature = "render")]
+    for comp in clip.open_database()?.layer_comps(clip.limits())? {
+        println!("layer comp {}: {:?}", comp.id, comp.name);
+    }
+
     // Canvas records expose dimensions and the root/current layer references.
     for canvas in document.canvases() {
         println!(
